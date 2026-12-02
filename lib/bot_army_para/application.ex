@@ -63,7 +63,11 @@ defmodule BotArmyPara.Application do
     else
       [
         {BotArmyPara.NATS.Consumer, []},
-        {Task.Supervisor, name: BotArmyPara.SearchTaskSupervisor, max_children: 10}
+        {Task.Supervisor, name: BotArmyPara.SearchTaskSupervisor, max_children: 10},
+        # Every request runs in one of these, so the consumer never blocks on the
+        # filesystem. 50 is well above the fleet's request concurrency; hitting it
+        # gets the caller an explicit :unavailable instead of a silent timeout.
+        {Task.Supervisor, name: BotArmyPara.RequestTaskSupervisor, max_children: 50}
         | children
       ]
     end

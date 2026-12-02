@@ -13,7 +13,8 @@ defmodule BotArmyPara.NATS.Consumer do
   use GenServer
   require Logger
   alias BotArmyLibraryCore.NATS.Decoder
-  alias BotArmyPara.{ParaFs, ParaNotes}
+  alias BotArmyPara.{Journal, ParaFs, ParaNotes}
+  alias BotArmyPara.NATS.Requests
   alias BotArmyLibraryRuntime.NATS.{Connection, Reply}
   alias BotArmyLibraryRuntime.{Registry, Tracing}
 
@@ -137,6 +138,11 @@ defmodule BotArmyPara.NATS.Consumer do
           end
 
         node_subscriptions = subscribe_subjects(conn, node_subjects)
+
+        case Journal.ensure(conn) do
+          :ok -> :ok
+          {:error, reason} -> Logger.warning("journal unavailable: #{inspect(reason)}")
+        end
 
         base_subscriptions =
           if state.role == :primary do
@@ -285,39 +291,74 @@ defmodule BotArmyPara.NATS.Consumer do
 
   defp handle_message(msg, state) do
     if msg.reply_to do
-      handle_request(msg, state)
+      # A request is journaled and handed to a task; the mailbox keeps draining
+      # while the filesystem does the work. See BotArmyPara.NATS.Requests.
+      Requests.dispatch(msg, state.conn)
     else
       handle_pubsub(msg)
     end
   end
 
-  defp normalize_subject(topic) do
-    """
-    Strip .air or .mini suffix from topic to get base subject.
-    E.g., "para.system.config.air" -> "para.system.config"
-    """
+  @doc """
+  Run one request to completion and publish its reply. Called from a task under
+  `BotArmyPara.RequestTaskSupervisor`, never inline in the consumer.
 
+  The handlers take a state map and only ever read `state.conn`, so a partial
+  state is enough — there is no consumer state to mutate from here.
+  """
+  def run_request(msg, conn) do
+    topic = normalize_subject(msg.topic)
+    handle_request(%{msg | topic: topic}, %{conn: conn})
+  rescue
+    error ->
+      Logger.error("request on #{msg.topic} crashed: #{inspect(error)}")
+      reply_crash(conn, msg.reply_to, error)
+  catch
+    :exit, reason ->
+      Logger.error("request on #{msg.topic} exited: #{inspect(reason)}")
+      reply_crash(conn, msg.reply_to, reason)
+  end
+
+  defp reply_crash(conn, reply_to, reason) do
+    if conn && reply_to do
+      Gnat.pub(conn, reply_to, Reply.error("request crashed: #{inspect(reason)}", :internal_error))
+    end
+  end
+
+  # Strip .air or .mini suffix from topic to get the base subject,
+  # e.g. "para.system.config.air" -> "para.system.config".
+  defp normalize_subject(topic) do
     topic
     |> String.replace_suffix(".air", "")
     |> String.replace_suffix(".mini", "")
   end
 
+  # One table of what a request can be. A subject that is not here is not a
+  # request this bot answers, and says so once at debug level rather than
+  # silently doing nothing.
+  @request_handlers %{
+    "para.fs.write" => :handle_para_fs_write,
+    "para.fs.read" => :handle_para_fs_read,
+    "para.fs.list" => :handle_para_fs_list,
+    "para.fs.search" => :handle_para_fs_search,
+    "para.capture.append" => :handle_para_capture_append,
+    "para.note.route" => :handle_para_note_route,
+    "para.digest.generate" => :handle_para_digest_generate,
+    "para.system.config" => :handle_para_system_config,
+    "para.auth.get_write_token" => :handle_para_auth_get_write_token
+  }
+
   defp handle_request(msg, state) do
-    Logger.info("[handle_request] Processing request on #{msg.topic} (reply_to: #{msg.reply_to})")
     base_subject = normalize_subject(msg.topic)
     msg_with_base = %{msg | topic: base_subject}
 
-    case base_subject do
-      "para.fs.write" -> handle_para_fs_write(msg_with_base, state)
-      "para.fs.read" -> handle_para_fs_read(msg_with_base, state)
-      "para.fs.list" -> handle_para_fs_list(msg_with_base, state)
-      "para.fs.search" -> handle_para_fs_search(msg_with_base, state)
-      "para.capture.append" -> handle_para_capture_append(msg_with_base, state)
-      "para.note.route" -> handle_para_note_route(msg_with_base, state)
-      "para.digest.generate" -> handle_para_digest_generate(msg_with_base, state)
-      "para.system.config" -> handle_para_system_config(msg_with_base, state)
-      "para.auth.get_write_token" -> handle_para_auth_get_write_token(msg_with_base, state)
-      _ -> Logger.debug("Unknown request/reply subject: #{msg.topic}")
+    case Map.fetch(@request_handlers, base_subject) do
+      {:ok, handler} ->
+        Logger.info("[handle_request] #{base_subject} (reply_to: #{msg.reply_to})")
+        apply(__MODULE__, handler, [msg_with_base, state])
+
+      :error ->
+        Logger.debug("Unknown request/reply subject: #{msg.topic}")
     end
   end
 
@@ -332,7 +373,8 @@ defmodule BotArmyPara.NATS.Consumer do
   end
 
   # Request/reply handlers
-  defp handle_para_fs_write(msg, state) do
+  @doc false
+  def handle_para_fs_write(msg, state) do
     response =
       with {:ok, payload} <- decode_request_body(msg.body),
            {:ok, data} <- ParaFs.handle_write(payload) do
@@ -350,7 +392,8 @@ defmodule BotArmyPara.NATS.Consumer do
     end
   end
 
-  defp handle_para_fs_read(msg, state) do
+  @doc false
+  def handle_para_fs_read(msg, state) do
     response =
       with {:ok, payload} <- decode_request_body(msg.body),
            {:ok, data} <- ParaFs.handle_read(payload) do
@@ -368,7 +411,8 @@ defmodule BotArmyPara.NATS.Consumer do
     end
   end
 
-  defp handle_para_fs_list(msg, state) do
+  @doc false
+  def handle_para_fs_list(msg, state) do
     response =
       with {:ok, payload} <- decode_request_body(msg.body),
            {:ok, data} <- ParaFs.handle_list(payload) do
@@ -386,7 +430,8 @@ defmodule BotArmyPara.NATS.Consumer do
     end
   end
 
-  defp handle_para_fs_search(msg, state) do
+  @doc false
+  def handle_para_fs_search(msg, state) do
     Logger.info("[para.fs.search] Spawning async search task for #{msg.reply_to}")
 
     case BotArmyPara.SearchWorker.spawn_search(
@@ -409,7 +454,8 @@ defmodule BotArmyPara.NATS.Consumer do
     end
   end
 
-  defp handle_para_capture_append(msg, state) do
+  @doc false
+  def handle_para_capture_append(msg, state) do
     response =
       with {:ok, payload} <- decode_request_body(msg.body),
            {:ok, data} <- ParaNotes.capture_append(payload) do
@@ -422,7 +468,8 @@ defmodule BotArmyPara.NATS.Consumer do
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
   end
 
-  defp handle_para_note_route(msg, state) do
+  @doc false
+  def handle_para_note_route(msg, state) do
     response =
       with {:ok, payload} <- decode_request_body(msg.body),
            {:ok, data} <- ParaNotes.route_note(payload) do
@@ -435,7 +482,8 @@ defmodule BotArmyPara.NATS.Consumer do
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
   end
 
-  defp handle_para_digest_generate(msg, state) do
+  @doc false
+  def handle_para_digest_generate(msg, state) do
     response =
       with {:ok, payload} <- decode_request_body(msg.body),
            {:ok, data} <- ParaNotes.digest_generate(payload) do
@@ -448,7 +496,8 @@ defmodule BotArmyPara.NATS.Consumer do
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
   end
 
-  defp handle_para_system_config(msg, state) do
+  @doc false
+  def handle_para_system_config(msg, state) do
     Logger.info(
       "[para.system.config] Handler invoked, state.conn present: #{inspect(state.conn != nil)}"
     )
@@ -485,7 +534,8 @@ defmodule BotArmyPara.NATS.Consumer do
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
   end
 
-  defp handle_para_auth_get_write_token(msg, state) do
+  @doc false
+  def handle_para_auth_get_write_token(msg, state) do
     response =
       case System.get_env("PARA_FS_WRITE_TOKEN") do
         token when is_binary(token) and byte_size(token) > 0 ->
