@@ -192,10 +192,10 @@ logs:
 NATS_ASK = nats --server "nats://$${NATS_HOST:-127.0.0.1}:$${NATS_PORT:-4222}"
 
 journal: ## Is the write queue draining? (pending / delivered / ack floor)
-	@$(NATS_ASK) request para.diagnostics.journal '{}' --raw 2>/dev/null | tail -1 | $(PY_PRETTY)
+	@$(NATS_ASK) request para.diagnostics.journal '{}' --raw 2>/dev/null | head -1 | $(PY_PRETTY)
 
 parked: ## Which writes were parked instead of replayed? LIMIT=5
-	@$(NATS_ASK) request para.diagnostics.journal.parked '{"limit":$(or $(LIMIT),5)}' --raw 2>/dev/null | tail -1 | $(PY_PRETTY)
+	@$(NATS_ASK) request para.diagnostics.journal.parked '{"limit":$(or $(LIMIT),5)}' --raw 2>/dev/null | head -1 | $(PY_PRETTY)
 
 ## Deploy bot via bot_army_infra (called by: make deploy-bot BOT=para from monorepo)
 ## This target is invoked by bot_army_infra's deploy-bot target
