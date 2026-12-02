@@ -52,11 +52,6 @@ defmodule BotArmyPara.ParaNotes do
 
   def digest_generate(_), do: {:error, "request body must be an object", :validation_error}
 
-  defp validate_schema_version(%{"schema_version" => @schema_version}), do: :ok
-
-  defp validate_schema_version(_),
-    do: {:error, ~s(schema_version must be "1.0"), :validation_error}
-
   defp source_slug(payload) do
     payload
     |> Map.get("source_bot", "unknown")

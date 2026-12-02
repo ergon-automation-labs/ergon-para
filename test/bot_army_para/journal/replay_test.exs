@@ -125,6 +125,17 @@ defmodule BotArmyPara.Journal.ReplayTest do
       assert BotArmyPara.Journal.Worker.filter_subject() == BotArmyPara.Journal.record_subject()
       assert BotArmyPara.Journal.Worker.durable() == "para_worker"
     end
+
+    test "the durable is node-independent, so a standby resumes the same position" do
+      # A per-node consumer name would give the standby its own position: on
+      # failover it would either replay everything the primary already applied
+      # or skip the entries the primary died holding. One shared durable means
+      # the standby takes over where the primary stopped.
+      durable = BotArmyPara.Journal.Worker.durable()
+      refute String.ends_with?(durable, "_air")
+      refute String.ends_with?(durable, "_mini")
+      assert durable == "para_worker"
+    end
   end
 
   describe "position in the stream" do

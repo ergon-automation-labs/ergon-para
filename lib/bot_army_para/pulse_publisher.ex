@@ -41,7 +41,11 @@ defmodule BotArmyPara.PulsePublisher do
 
   @impl true
   def handle_info(:publish_health, state) do
-    Task.start(fn -> publish_system_health(state) end)
+    Task.start(fn ->
+      publish_system_health(state)
+      publish_journal_depth()
+    end)
+
     Process.send_after(self(), :publish_health, @health_interval_ms)
     {:noreply, state}
   end
@@ -103,7 +107,41 @@ defmodule BotArmyPara.PulsePublisher do
     end
   end
 
+  defp publish_journal_depth do
+    health = journal_health()
+
+    payload = %{
+      service: @service_name,
+      signal: health[:signal] || :unknown,
+      role: health[:role],
+      listening: health[:listening],
+      pending: get_in(health, [:stats, :pending]),
+      ack_pending: get_in(health, [:stats, :ack_pending]),
+      delivered: get_in(health, [:stats, :delivered]),
+      ack_floor: get_in(health, [:stats, :ack_floor]),
+      at: DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    case BotArmyLibraryRuntime.NATS.Publisher.publish("bot.#{@service_name}.journal", payload) do
+      {:ok, _} -> :ok
+      {:error, reason} -> Logger.warning("[PulsePublisher] journal depth publish failed: #{inspect(reason)}")
+    end
+  end
+
+  # A stalled queue is the failure this bot now has to be able to report about
+  # itself: writes are stored in PARA_JOURNAL and applied by the worker, so
+  # "pending stopped being zero" is the difference between a healthy bot and a
+  # bot that answers nothing while holding everyone's writes.
+  defp journal_health do
+    BotArmyPara.Journal.Worker.health()
+  catch
+    :exit, _ -> %{signal: :unknown, role: :unknown, listening: false, stats: nil}
+  end
+
   defp health_signal do
-    :nominal
+    case journal_health()[:signal] do
+      signal when signal in [:nominal, :degraded, :critical] -> signal
+      _ -> :nominal
+    end
   end
 end

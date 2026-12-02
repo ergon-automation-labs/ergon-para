@@ -64,8 +64,9 @@ never judged.
 redelivered while it is still running; for an idempotent write that is harmless,
 for an append it surfaces as a parked duplicate-looking notice. After
 `max_deliver` (5) the server stops handing an entry out and it sits unacked —
-visible as `num_pending > 0` on `$JS.API.CONSUMER.INFO.PARA_JOURNAL.para_worker`,
-which is the number to watch. Nothing rewrites a file to a previous state: this
+which shows up as `pending > 0` in `make journal`, as `num_pending` on
+`$JS.API.CONSUMER.INFO.PARA_JOURNAL.para_worker`, and as `degraded` on the
+health beat. Nothing rewrites a file to a previous state: this
 replays *requests*, it does not undo them.
 
 Reads stay on the fast path (task, no journal at all): losing a read costs a
@@ -77,6 +78,36 @@ every current caller is synchronous request/reply, so none of them notice.
 Read a journal entry back with `nats stream view PARA_JOURNAL --last 5`
 (read-only; the write path is the subjects above).
 
+## Watching the queue, without a NATS console
+
+Self-heal is only worth having if a stall is visible. Two read-only questions,
+answered by the bot itself:
+
+```
+make journal          # is the write queue draining?
+make parked LIMIT=5   # which writes were parked instead of replayed?
+```
+
+`make journal` asks `para.diagnostics.journal` → `%{signal, role, listening,
+pending, ack_pending, delivered, ack_floor}`. `make parked` asks
+`para.diagnostics.journal.parked` → the newest parked entries as stored, body
+included, so one can be applied by hand. Both subjects sit outside the journal
+stream, so asking does not become an entry.
+
+The same numbers ride along on every health beat:
+
+- `bot.para.health` (request/reply) — `status`, `version`, `role` and the journal
+  block. This is what `make verify-bot-nats BOT=para` asks for.
+- `system.health` (every 30 s) — `nominal` while the queue drains, `degraded`
+  when `pending > 0` or a primary is not listening, `critical` above 100 pending.
+  A bot that is up but not applying writes is not healthy in the way this
+  service now needs to be healthy.
+- `bot.para.journal` (every 30 s) — the raw depth, for anything that wants to
+  chart it rather than judge it.
+
+A brief server timeout keeps the last good sample: *unknown* must never be
+rendered as a comfortable zero.
+
 ## Architecture
 
 - `para_fs` — safe writes (atomic, prefix-gated, size-capped)
@@ -84,9 +115,12 @@ Read a journal entry back with `nats stream view PARA_JOURNAL --last 5`
 - `search_worker` — filesystem search
 - `nats/requests` — journal + task dispatch for every request
 - `journal` — the durable request record (`PARA_JOURNAL`)
+- `journal/replay` — what a delivery means (`:apply` / `:park`)
+- `journal/worker` — the consumer that applies writes and answers queue questions
+- `journal/diagnostics` — queue depth and parked entries, read-only
 - `nats/consumer` — registrations + handlers; leader election via
   `PARA_NODE_ROLE` (standby→primary flip re-registers)
-- `pulse_publisher` — `system.health` pulses
+- `pulse_publisher` — `system.health` pulses, carrying the queue's signal
 - `http_client` — outbound HTTP
 
 ## Auth contract

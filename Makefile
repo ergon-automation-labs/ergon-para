@@ -1,6 +1,8 @@
 SCRIPTS_DIRECTORY ?= $(abspath $(CURDIR)/../scripts)
 
-.PHONY: setup help deps test dialyzer coverage check format clean release publish-release setup-hooks setup-db reset-db logs push-and-publish deploy-bot
+PY_PRETTY ?= python3 -m json.tool
+
+.PHONY: setup help deps test dialyzer coverage check format clean release publish-release setup-hooks setup-db reset-db logs push-and-publish deploy-bot journal parked
 
 _FIND_MONOREPO_ROOT = \
 	if [ -n "$(MONOREPO_ROOT)" ]; then \
@@ -39,6 +41,10 @@ help:
 	@echo "  make check           - Run all checks (test, credo, dialyzer)"
 	@echo "  make format          - Format Elixir code"
 	@echo "  make clean           - Clean build artifacts"
+	@echo ""
+	@echo "Journal diagnostics (read-only, asks the running bot):"
+	@echo "  make journal         - is the write queue draining?"
+	@echo "  make parked          - which writes were parked? (LIMIT=5)"
 	@echo ""
 	@echo "Operations (deployed server logs):"
 	@echo "  make logs            - Tail server log with grc (auto-detected by repo name; make -C .. install-grc)"
@@ -178,6 +184,18 @@ push-and-publish: git-push publish-release
 
 logs:
 	@$(SCRIPTS_DIRECTORY)/tail_bot_log.sh
+
+# --- Journal diagnostics (read-only) -----------------------------------------
+# The queue that applies writes is only useful if a stall is visible. These two
+# targets ask the bot itself: nothing is written, acked or deleted.
+
+NATS_ASK = nats --server "nats://$${NATS_HOST:-127.0.0.1}:$${NATS_PORT:-4222}"
+
+journal: ## Is the write queue draining? (pending / delivered / ack floor)
+	@$(NATS_ASK) request para.diagnostics.journal '{}' --raw 2>/dev/null | tail -1 | $(PY_PRETTY)
+
+parked: ## Which writes were parked instead of replayed? LIMIT=5
+	@$(NATS_ASK) request para.diagnostics.journal.parked '{"limit":$(or $(LIMIT),5)}' --raw 2>/dev/null | tail -1 | $(PY_PRETTY)
 
 ## Deploy bot via bot_army_infra (called by: make deploy-bot BOT=para from monorepo)
 ## This target is invoked by bot_army_infra's deploy-bot target

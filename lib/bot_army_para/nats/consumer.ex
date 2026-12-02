@@ -13,10 +13,10 @@ defmodule BotArmyPara.NATS.Consumer do
   use GenServer
   require Logger
   alias BotArmyLibraryCore.NATS.Decoder
-  alias BotArmyPara.NATS.Requests
-  alias BotArmyPara.{Journal, ParaFs, ParaNotes}
   alias BotArmyLibraryRuntime.NATS.{Connection, Reply}
   alias BotArmyLibraryRuntime.{Registry, Tracing}
+  alias BotArmyPara.{Journal, ParaFs, ParaNotes}
+  alias BotArmyPara.NATS.Requests
 
   @reconnect_delay_ms 5000
   @registry_heartbeat_ms 20_000
@@ -36,7 +36,10 @@ defmodule BotArmyPara.NATS.Consumer do
     "para.note.route",
     "para.digest.generate",
     "para.system.config",
-    "para.auth.get_write_token"
+    "para.auth.get_write_token",
+    # Fleet health check target (make verify-bot-nats BOT=para). Primary only,
+    # like every other base subject: two answers to one request is a race.
+    "bot.para.health"
   ]
 
   # Register subjects with their metadata for runtime discovery
@@ -371,7 +374,8 @@ defmodule BotArmyPara.NATS.Consumer do
     "para.note.route" => :handle_para_note_route,
     "para.digest.generate" => :handle_para_digest_generate,
     "para.system.config" => :handle_para_system_config,
-    "para.auth.get_write_token" => :handle_para_auth_get_write_token
+    "para.auth.get_write_token" => :handle_para_auth_get_write_token,
+    "bot.para.health" => :handle_health
   }
 
   defp handle_request(msg, state) do
@@ -558,6 +562,65 @@ defmodule BotArmyPara.NATS.Consumer do
       })
 
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+  end
+
+  @doc """
+  `bot.para.health` — the answer `make verify-bot-nats BOT=para` looks for.
+
+  It reports the write queue as well as liveness: a bot that is up but not
+  applying writes is not healthy in the way this service now needs to be
+  healthy. `status` is `ok` only when the queue is draining.
+  """
+  def handle_health(msg, state) do
+    response = Reply.ok(health_payload())
+
+    if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+  rescue
+    error ->
+      Logger.warning("health handler failed: #{inspect(error)}")
+      if state.conn, do: Gnat.pub(state.conn, msg.reply_to, Reply.error("health unavailable", :unavailable))
+  catch
+    :exit, reason ->
+      Logger.warning("health handler could not reach the journal worker: #{inspect(reason)}")
+
+      if state.conn,
+        do: Gnat.pub(state.conn, msg.reply_to, Reply.error("health unavailable", :unavailable))
+  end
+
+  @doc "The health answer as a map, without a connection. Tested directly."
+  def health_payload do
+    journal = journal_health()
+
+    status =
+      case journal[:signal] do
+        :nominal -> "ok"
+        :degraded -> "degraded"
+        :critical -> "critical"
+        _ -> "unknown"
+      end
+
+    %{
+      "status" => status,
+      "service" => "para",
+      "version" => @version,
+      "role" => to_string(journal[:role] || :unknown),
+      "journal" => %{
+        "signal" => to_string(journal[:signal] || :unknown),
+        "listening" => journal[:listening],
+        "pending" => get_in(journal, [:stats, :pending]),
+        "ack_pending" => get_in(journal, [:stats, :ack_pending]),
+        "delivered" => get_in(journal, [:stats, :delivered])
+      },
+      "at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+  end
+
+  # A bot whose worker is down is still up; it just cannot say anything about
+  # its queue. Report that as unknown rather than crashing the health answer.
+  defp journal_health do
+    BotArmyPara.Journal.Worker.health()
+  catch
+    :exit, _ -> %{role: :unknown, listening: false, signal: :unknown, stats: nil}
   end
 
   @doc false

@@ -54,7 +54,7 @@ defmodule BotArmyPara.Journal.Worker do
 
   alias BotArmyLibraryRuntime.NATS.{Connection, JetStream}
   alias BotArmyPara.Journal
-  alias BotArmyPara.Journal.Replay
+  alias BotArmyPara.Journal.{Diagnostics, Replay}
 
   # The delivery subject must sit OUTSIDE the stream's own subjects: delivering
   # into the stream would make the consumer feed itself, and NATS refuses it
@@ -99,7 +99,16 @@ defmodule BotArmyPara.Journal.Worker do
     # exists; the periodic reconcile is the safety net so a lost cast cannot
     # leave the queue unread.
     Process.send_after(self(), :reconcile, Keyword.get(opts, :reconcile_ms, 2_000))
-    {:ok, %{conn: nil, sub: nil, role: Keyword.get(opts, :role, :standby)}}
+
+    {:ok,
+     %{
+       conn: nil,
+       sub: nil,
+       diag_subs: [],
+       role: Keyword.get(opts, :role, :standby),
+       stats: nil,
+       stats_at: nil
+     }}
   end
 
   @impl true
@@ -122,6 +131,7 @@ defmodule BotArmyPara.Journal.Worker do
   @impl true
   def handle_info(:reconcile, state) do
     Process.send_after(self(), :reconcile, @reconcile_ms)
+    state = refresh_stats(state)
 
     case role() do
       :primary -> handle_cast({:role, :primary}, state)
@@ -146,7 +156,20 @@ defmodule BotArmyPara.Journal.Worker do
   # A delivered journal entry. Never handled inline: the handler may take a while,
   # and the ack must wait for it, so both live in the task.
   def handle_info({:msg, msg}, state) do
-    run(msg, state.conn)
+    cond do
+      msg.topic == @deliver_subject ->
+        run(msg, state.conn)
+
+      msg.topic == Diagnostics.stats_subject() ->
+        reply(msg, state.conn, stats_payload(state))
+
+      msg.topic == Diagnostics.parked_subject() ->
+        reply(msg, state.conn, parked_payload(msg, state.conn))
+
+      true ->
+        :ok
+    end
+
     {:noreply, state}
   end
 
@@ -163,12 +186,24 @@ defmodule BotArmyPara.Journal.Worker do
   defp subscribe(state) do
     with {:ok, conn} <- GenServer.call(Connection, :get_connection, 5_000),
          :ok <- ensure_consumer(conn),
-         {:ok, sub} <- Gnat.sub(conn, self(), @deliver_subject) do
+         {:ok, sub} <- Gnat.sub(conn, self(), @deliver_subject),
+         {:ok, diag_subs} <- subscribe_diagnostics(conn) do
       Logger.info("journal worker listening on #{@deliver_subject} (#{@durable})")
-      {:ok, %{state | conn: conn, sub: sub, role: :primary}}
+      {:ok, %{state | conn: conn, sub: sub, diag_subs: diag_subs, role: :primary}}
     else
       {:error, reason} -> {:error, reason, state}
     end
+  end
+
+  defp subscribe_diagnostics(conn) do
+    subjects = [Diagnostics.stats_subject(), Diagnostics.parked_subject()]
+
+    Enum.reduce_while(subjects, {:ok, []}, fn subject, {:ok, acc} ->
+      case Gnat.sub(conn, self(), subject) do
+        {:ok, sid} -> {:cont, {:ok, [sid | acc]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp ensure_consumer(conn) do
@@ -186,9 +221,9 @@ defmodule BotArmyPara.Journal.Worker do
 
   defp unsubscribe(%{sub: nil} = state), do: state
 
-  defp unsubscribe(%{conn: conn, sub: sub} = state) do
-    Gnat.unsub(conn, sub)
-    %{state | sub: nil}
+  defp unsubscribe(%{conn: conn, sub: sub, diag_subs: diag_subs} = state) do
+    Enum.each([sub | diag_subs], &Gnat.unsub(conn, &1))
+    %{state | sub: nil, diag_subs: []}
   end
 
   defp run(msg, conn) do
@@ -258,4 +293,83 @@ defmodule BotArmyPara.Journal.Worker do
   rescue
     error -> Logger.warning("could not park journal entry: #{inspect(error)}")
   end
+
+  @doc """
+  Is the queue being drained, as far as this node can tell?
+
+  Returns `%{signal: :nominal | :degraded | :critical, ...numbers}`. A stall is
+  `:degraded`, not silence: the health envelope is the only thing in the fleet
+  that watches this number.
+  """
+  def health, do: GenServer.call(__MODULE__, :health, 5_000)
+
+  @doc false
+  def signal(%{role: :standby}), do: :nominal
+  def signal(%{listening: false}), do: :degraded
+
+  def signal(%{stats: nil}), do: :degraded
+
+  def signal(%{stats: %{pending: pending}}) when is_integer(pending) and pending > 100,
+    do: :critical
+
+  def signal(%{stats: %{pending: pending}}) when is_integer(pending) and pending > 0,
+    do: :degraded
+
+  def signal(_), do: :nominal
+
+  @impl true
+  def handle_call(:health, _from, state) do
+    payload = %{
+      role: state.role,
+      listening: not is_nil(state.sub),
+      stats: state.stats,
+      stats_at: state.stats_at
+    }
+
+    {:reply, Map.put(payload, :signal, signal(payload)), state}
+  end
+
+  defp refresh_stats(%{conn: nil} = state), do: state
+
+  defp refresh_stats(state) do
+    case Diagnostics.stats(state.conn) do
+      {:ok, stats} -> %{state | stats: stats, stats_at: DateTime.utc_now()}
+      # Keep the last good sample: a brief timeout must not read as an empty queue.
+      {:error, _reason} -> state
+    end
+  end
+
+  defp stats_payload(state) do
+    %{
+      ok: true,
+      role: state.role,
+      listening: not is_nil(state.sub),
+      signal: signal(%{role: state.role, listening: not is_nil(state.sub), stats: state.stats}),
+      stats: state.stats,
+      stats_at: state.stats_at && DateTime.to_iso8601(state.stats_at)
+    }
+  end
+
+  defp parked_payload(msg, conn) do
+    limit =
+      case Jason.decode(msg.body || "{}") do
+        {:ok, %{"limit" => limit}} -> limit
+        _ -> 5
+      end
+
+    case Diagnostics.parked(conn, limit) do
+      {:ok, entries} -> %{ok: true, count: length(entries), entries: entries}
+      {:error, reason} -> %{ok: false, error: inspect(reason)}
+    end
+  end
+
+  defp reply(%{reply_to: nil}, _conn, _payload), do: :ok
+
+  defp reply(msg, conn, payload) when is_pid(conn) or is_atom(conn) do
+    Gnat.pub(conn, msg.reply_to, Jason.encode!(payload))
+  rescue
+    error -> Logger.warning("could not answer #{msg.topic}: #{inspect(error)}")
+  end
+
+  defp reply(_msg, _conn, _payload), do: :ok
 end

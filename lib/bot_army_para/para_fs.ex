@@ -12,7 +12,8 @@ defmodule BotArmyPara.ParaFs do
 
   @spec handle_write(payload()) :: {:ok, map()} | {:error, String.t(), atom()}
   def handle_write(payload) when is_map(payload) do
-    with :ok <- validate_auth_token(payload),
+    with :ok <- validate_schema_version(payload),
+         :ok <- validate_auth_token(payload),
          {:ok, relative_path} <- normalize_relative_path(payload["relative_path"]),
          :ok <- not_a_bucket(relative_path),
          {:ok, content} <- decode_content(payload),
@@ -89,6 +90,12 @@ defmodule BotArmyPara.ParaFs do
   def default_root do
     System.get_env("PARA_FS_ROOT") || Path.expand("~/Documents/personal_os")
   end
+
+  # `schema_version` is optional in the request contract: the caller's shape is
+  # the version, and every caller in the fleet sends 1.0. It is checked when it
+  # is present so a wrong version is a clear error rather than a silently
+  # misread payload — and it stays honest code instead of a dead clause.
+  defp validate_schema_version(payload) when not is_map_key(payload, "schema_version"), do: :ok
 
   defp validate_schema_version(%{"schema_version" => @schema_version}), do: :ok
 
@@ -413,7 +420,7 @@ defmodule BotArmyPara.ParaFs do
     end)
   end
 
-  defp recurse_subdirs(names, dir, query, pattern, scope, search_content, para_root, accumulated)
+  defp recurse_subdirs(_names, _dir, _query, _pattern, _scope, _search_content, _para_root, accumulated)
        when length(accumulated) >= 100 do
     accumulated
   end
