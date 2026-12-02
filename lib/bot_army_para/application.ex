@@ -63,6 +63,9 @@ defmodule BotArmyPara.Application do
     else
       [
         {BotArmyPara.NATS.Consumer, []},
+        # Started after the consumer, which casts it the leader role; until the
+        # first cast it stays idle and holds its place in the journal.
+        BotArmyPara.Journal.Worker,
         {Task.Supervisor, name: BotArmyPara.SearchTaskSupervisor, max_children: 10},
         # Every request runs in one of these, so the consumer never blocks on the
         # filesystem. 50 is well above the fleet's request concurrency; hitting it

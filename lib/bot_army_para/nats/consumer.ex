@@ -13,8 +13,8 @@ defmodule BotArmyPara.NATS.Consumer do
   use GenServer
   require Logger
   alias BotArmyLibraryCore.NATS.Decoder
-  alias BotArmyPara.{Journal, ParaFs, ParaNotes}
   alias BotArmyPara.NATS.Requests
+  alias BotArmyPara.{Journal, ParaFs, ParaNotes}
   alias BotArmyLibraryRuntime.NATS.{Connection, Reply}
   alias BotArmyLibraryRuntime.{Registry, Tracing}
 
@@ -111,6 +111,9 @@ defmodule BotArmyPara.NATS.Consumer do
     {:ok, state, {:continue, :connect}}
   end
 
+  @doc "The role this node currently holds. Used by the journal worker to reconcile."
+  def role, do: GenServer.call(__MODULE__, :role, 5_000)
+
   @doc """
   Called by `BotArmyLibraryRuntime.LeaderElection`'s `on_role_change` callback.
   """
@@ -174,6 +177,9 @@ defmodule BotArmyPara.NATS.Consumer do
   end
 
   @impl true
+  def handle_call(:role, _from, state), do: {:reply, state.role, state}
+
+  @impl true
   def handle_cast({:leader_role_changed, :primary}, %{conn: nil} = state) do
     Logger.warning(
       "Para consumer designated PRIMARY, but NATS not connected yet — will subscribe once connected"
@@ -194,11 +200,16 @@ defmodule BotArmyPara.NATS.Consumer do
     Registry.register(@registry_bot_name, @subjects, @version)
     Process.send_after(self(), :registry_heartbeat, @registry_heartbeat_ms)
 
+    # Two nodes listening on one JetStream deliver subject would both apply every
+    # journaled write; the worker subscribes only while we are primary.
+    Journal.Worker.role_changed(:primary)
+
     {:noreply,
      %{state | role: :primary, base_subscriptions: base_subscriptions, registry_registered?: true}}
   end
 
   def handle_cast({:leader_role_changed, :primary}, state) do
+    Journal.Worker.role_changed(:primary)
     {:noreply, %{state | role: :primary}}
   end
 
@@ -208,6 +219,8 @@ defmodule BotArmyPara.NATS.Consumer do
     if state.conn do
       Enum.each(state.base_subscriptions, &Gnat.unsub(state.conn, &1))
     end
+
+    Journal.Worker.role_changed(:standby)
 
     {:noreply, %{state | role: :standby, base_subscriptions: []}}
   end
@@ -290,12 +303,18 @@ defmodule BotArmyPara.NATS.Consumer do
   end
 
   defp handle_message(msg, state) do
-    if msg.reply_to do
-      # A request is journaled and handed to a task; the mailbox keeps draining
-      # while the filesystem does the work. See BotArmyPara.NATS.Requests.
-      Requests.dispatch(msg, state.conn)
-    else
-      handle_pubsub(msg)
+    cond do
+      is_nil(msg.reply_to) ->
+        handle_pubsub(msg)
+
+      # A write is queued durably and applied by BotArmyPara.Journal.Worker, so a
+      # restart between "arrived" and "written" redelivers it instead of losing it.
+      Requests.mutating?(msg.topic) ->
+        Requests.queue(msg, state.conn)
+
+      # A read changes nothing; losing one costs a retry, so it answers here.
+      true ->
+        Requests.dispatch(msg, state.conn)
     end
   end
 
@@ -305,18 +324,25 @@ defmodule BotArmyPara.NATS.Consumer do
 
   The handlers take a state map and only ever read `state.conn`, so a partial
   state is enough — there is no consumer state to mutate from here.
+
+  Returns `:ok` when the reply was published and `{:error, reason}` when the
+  request crashed, because the journal worker only acknowledges work it knows
+  finished. A crash must be a redelivery, not a silent loss.
   """
   def run_request(msg, conn) do
     topic = normalize_subject(msg.topic)
     handle_request(%{msg | topic: topic}, %{conn: conn})
+    :ok
   rescue
     error ->
       Logger.error("request on #{msg.topic} crashed: #{inspect(error)}")
       reply_crash(conn, msg.reply_to, error)
+      {:error, error}
   catch
     :exit, reason ->
       Logger.error("request on #{msg.topic} exited: #{inspect(reason)}")
       reply_crash(conn, msg.reply_to, reason)
+      {:error, reason}
   end
 
   defp reply_crash(conn, reply_to, reason) do

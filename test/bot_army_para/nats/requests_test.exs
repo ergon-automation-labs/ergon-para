@@ -22,6 +22,14 @@ defmodule BotArmyPara.NATS.RequestsTest do
     def record(_conn, _topic, _body, _opts), do: raise("journal exploded")
   end
 
+  defmodule CountingJournal do
+    @moduledoc false
+    def record(_conn, _topic, _body, _opts) do
+      Process.put(:journal_calls, (Process.get(:journal_calls) || 0) + 1)
+      {:error, :down}
+    end
+  end
+
   setup do
     sup =
       start_supervised!(
@@ -68,8 +76,6 @@ defmodule BotArmyPara.NATS.RequestsTest do
   end
 
   test "the request is journaled with its subject, body and caller inbox", %{sup: sup} do
-    test_pid = self()
-
     Requests.dispatch(msg("para.fs.write"), :conn,
       supervisor: sup,
       journal: Recorder,
@@ -146,6 +152,50 @@ defmodule BotArmyPara.NATS.RequestsTest do
   test "a journal entry never lands on the subject it came from", _ do
     refute Journal.record_subject() =~ "para.fs."
     assert Journal.record_subject() == "para.journal.req"
+  end
+
+  test "queue/3 journals a write and does not run it here", %{sup: sup} do
+    test_pid = self()
+
+    Requests.queue(msg("para.fs.write"), :conn,
+      supervisor: sup,
+      journal: Recorder,
+      handler: fn _, _ -> send(test_pid, :ran_inline) end
+    )
+
+    assert_receive {:journaled, :conn, "para.fs.write", _body, "_INBOX.abc"}
+    refute_receive :ran_inline, 50
+  end
+
+  test "queue/3 runs the write when the journal refuses it, so work is not dropped", %{sup: sup} do
+    test_pid = self()
+
+    Requests.queue(msg("para.fs.write"), :conn,
+      supervisor: sup,
+      journal: BrokenJournal,
+      handler: fn m, _ -> send(test_pid, {:ran, m.topic}) end
+    )
+
+    assert_receive {:ran, "para.fs.write"}
+  end
+
+  test "the fallback records once, not twice", %{sup: sup} do
+    Requests.queue(msg("para.fs.write"), :conn,
+      supervisor: sup,
+      journal: CountingJournal,
+      handler: fn _, _ -> :ok end
+    )
+
+    assert Process.get(:journal_calls) == 1
+  end
+
+  test "only file-changing requests are queued" do
+    assert Requests.mutating?("para.fs.write")
+    assert Requests.mutating?("para.capture.append")
+    assert Requests.mutating?("para.note.route")
+    refute Requests.mutating?("para.fs.read")
+    refute Requests.mutating?("para.fs.list")
+    refute Requests.mutating?("para.fs.search")
   end
 
   test "recording with no connection is refused quietly, not fatally" do

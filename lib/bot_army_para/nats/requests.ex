@@ -40,6 +40,19 @@ defmodule BotArmyPara.NATS.Requests do
   Dispatch never raises: a journal failure is logged and ignored, and a refused
   task gets an immediate `:unavailable` reply rather than silence, so the caller
   learns the bot is saturated instead of waiting out its timeout.
+
+  ## Reads answer here, writes go through the queue
+
+  `dispatch/3` is for requests that change nothing: read, list, search, digest,
+  config. A read that is lost costs the caller one retry and no data.
+
+  `queue/3` is for requests that change a file. Those are journaled and *only*
+  journaled — the reply comes from `BotArmyPara.Journal.Worker`, which executes
+  the entry and acknowledges it after the write landed. That ordering is what
+  makes recovery possible: an entry the bot never acknowledged is delivered
+  again after a restart. If the journal is unavailable, `queue/3` falls back to
+  running the request directly, because a durability guarantee that drops work
+  is worse than a missing guarantee.
   """
 
   require Logger
@@ -50,8 +63,16 @@ defmodule BotArmyPara.NATS.Requests do
   @default_supervisor BotArmyPara.RequestTaskSupervisor
 
   @doc """
+  Is this a request that changes a file? Those go through the durable queue.
+  """
+  defdelegate mutating?(subject), to: BotArmyPara.Journal.Replay
+
+  @doc """
   Journal the request, then run it in a task. Returns `:ok` once the task is
   started (not once the work is done).
+
+  `journal: nil` skips the journal — used for the fallback below, so a request is
+  never recorded twice and applied twice.
   """
   @spec dispatch(map(), pid() | atom() | nil, keyword()) :: :ok
   def dispatch(msg, conn, opts \\ []) do
@@ -73,21 +94,45 @@ defmodule BotArmyPara.NATS.Requests do
     end
   end
 
+  @doc """
+  Journal a mutating request and let the worker apply it.
+
+  Nothing executes here. The entry lands in `PARA_JOURNAL`; `Journal.Worker`
+  applies it and acks, so a restart between "arrived" and "written" redelivers
+  the work instead of losing it. Falls back to inline dispatch if the journal
+  refuses the record.
+  """
+  @spec queue(map(), pid() | atom() | nil, keyword()) :: :ok
+  def queue(msg, conn, opts \\ []) do
+    journal = Keyword.get(opts, :journal, @default_journal)
+
+    case record(journal, conn, msg) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("journal unavailable (#{inspect(reason)}), applying #{msg.topic} directly")
+        dispatch(msg, conn, Keyword.put(opts, :journal, nil))
+    end
+  end
+
+  defp record(nil, _conn, _msg), do: :ok
+
   defp record(journal, conn, msg) do
     case journal.record(conn, msg.topic, msg.body, reply_to: msg.reply_to) do
       :ok ->
         :ok
 
       {:error, reason} ->
-        # Journaling is a safety net, not a gate. A request that arrived is
-        # still served when the net is missing.
+        # Journaling is a safety net, not a gate. A read that arrived is still
+        # served when the net is missing (a write falls back to direct dispatch).
         Logger.warning("could not journal #{msg.topic}: #{inspect(reason)}")
-        :ok
+        {:error, reason}
     end
   rescue
     error ->
       Logger.warning("journal raised on #{msg.topic}: #{inspect(error)}")
-      :ok
+      {:error, error}
   end
 
   defp reject(pub, conn, reply_to, reason) do
