@@ -78,8 +78,8 @@ defmodule BotArmyPara.NATS.RequestsTest do
     assert_receive {:ran, "para.fs.list", :the_conn}
   end
 
-  test "the request is journaled with its subject, body and caller inbox", %{sup: sup} do
-    Requests.dispatch(msg("para.fs.write"), :conn,
+  test "a journalled write carries its subject, body and caller inbox", %{sup: sup} do
+    Requests.queue(msg("para.fs.write"), :conn,
       supervisor: sup,
       journal: Recorder,
       handler: fn _, _ -> :ok end
@@ -89,22 +89,20 @@ defmodule BotArmyPara.NATS.RequestsTest do
     assert body =~ "relative_path"
   end
 
-  test "a journal that errors does not stop the request", %{sup: sup} do
-    test_pid = self()
-
-    Requests.dispatch(msg(), :conn,
+  test "a read is not journalled, so the worker does not run it a second time", %{sup: sup} do
+    Requests.dispatch(msg("para.fs.list"), :conn,
       supervisor: sup,
-      journal: BrokenJournal,
-      handler: fn _, _ -> send(test_pid, :still_ran) end
+      journal: Recorder,
+      handler: fn _, _ -> :ok end
     )
 
-    assert_receive :still_ran
+    refute_receive {:journaled, _, _, _, _}, 50
   end
 
-  test "a journal that raises does not stop the request either", %{sup: sup} do
+  test "a journal that raises does not stop the write either", %{sup: sup} do
     test_pid = self()
 
-    Requests.dispatch(msg(), :conn,
+    Requests.queue(msg("para.fs.write"), :conn,
       supervisor: sup,
       journal: RaisingJournal,
       handler: fn _, _ -> send(test_pid, :still_ran) end

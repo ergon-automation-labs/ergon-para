@@ -60,8 +60,9 @@ Parking appends is the point: a duplicated note is a real cost. Parking every
 append would be a worse bug than a duplicate, which is why the first delivery is
 never judged.
 
-Reads stay on the fast path (journal + task, no queue): losing a read costs a
-retry and no data.
+Reads stay on the fast path (task, no journal at all): losing a read costs a
+retry and no data, and a journaled read would be executed a second time by the
+worker.
 
 Order between two concurrent requests to the same file is **not** promised;
 every current caller is synchronous request/reply, so none of them notice.

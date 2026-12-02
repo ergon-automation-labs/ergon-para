@@ -44,7 +44,11 @@ defmodule BotArmyPara.NATS.Requests do
   ## Reads answer here, writes go through the queue
 
   `dispatch/3` is for requests that change nothing: read, list, search, digest,
-  config. A read that is lost costs the caller one retry and no data.
+  config. A read that is lost costs the caller one retry and no data, so reads
+  are **not** journaled: the worker drains the journal, and a journaled read
+  would be executed a second time by the worker for no benefit. (It was, for
+  about a minute: every read on the bus ran twice and sent a reply to an inbox
+  nobody was listening on.)
 
   `queue/3` is for requests that change a file. Those are journaled and *only*
   journaled — the reply comes from `BotArmyPara.Journal.Worker`, which executes
@@ -68,20 +72,15 @@ defmodule BotArmyPara.NATS.Requests do
   defdelegate mutating?(subject), to: BotArmyPara.Journal.Replay
 
   @doc """
-  Journal the request, then run it in a task. Returns `:ok` once the task is
-  started (not once the work is done).
-
-  `journal: nil` skips the journal — used for the fallback below, so a request is
-  never recorded twice and applied twice.
+  Run the request in a task. Returns `:ok` once the task is started (not once the
+  work is done). Nothing is journaled here: this path is for reads and for the
+  fallback when a write cannot be journaled.
   """
   @spec dispatch(map(), pid() | atom() | nil, keyword()) :: :ok
   def dispatch(msg, conn, opts \\ []) do
-    journal = Keyword.get(opts, :journal, @default_journal)
     supervisor = Keyword.get(opts, :supervisor, @default_supervisor)
     handler = Keyword.get(opts, :handler, &BotArmyPara.NATS.Consumer.run_request/2)
     pub = Keyword.get(opts, :pub, &Gnat.pub/4)
-
-    record(journal, conn, msg)
 
     case Task.Supervisor.start_child(supervisor, fn -> handler.(msg, conn) end) do
       {:ok, _pid} ->
@@ -112,7 +111,7 @@ defmodule BotArmyPara.NATS.Requests do
 
       {:error, reason} ->
         Logger.warning("journal unavailable (#{inspect(reason)}), applying #{msg.topic} directly")
-        dispatch(msg, conn, Keyword.put(opts, :journal, nil))
+        dispatch(msg, conn, opts)
     end
   end
 
