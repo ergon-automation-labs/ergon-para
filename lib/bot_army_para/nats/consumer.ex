@@ -593,7 +593,7 @@ defmodule BotArmyPara.NATS.Consumer do
 
     status =
       case journal[:signal] do
-        :nominal -> "ok"
+        :nominal -> "healthy"
         :degraded -> "degraded"
         :critical -> "critical"
         _ -> "unknown"

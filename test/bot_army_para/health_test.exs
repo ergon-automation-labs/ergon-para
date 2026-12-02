@@ -22,7 +22,7 @@ defmodule BotArmyPara.HealthTest do
     assert payload["service"] == "para"
     assert payload["version"] == Mix.Project.config()[:version]
     assert payload["role"] == "standby"
-    assert payload["status"] == "ok"
+    assert payload["status"] == "healthy"
   end
 
   test "a primary that cannot listen reports degraded, because its queue is not draining" do

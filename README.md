@@ -96,8 +96,10 @@ stream, so asking does not become an entry.
 
 The same numbers ride along on every health beat:
 
-- `bot.para.health` (request/reply) — `status`, `version`, `role` and the journal
-  block. This is what `make verify-bot-nats BOT=para` asks for.
+- `bot.para.health` (request/reply) — `status` (`healthy` / `degraded` /
+  `critical`), `version`, `role` and the journal block. This is what
+  `make verify-bot-nats BOT=para` asks for, so the deploy check now has a
+  subject to hear from.
 - `system.health` (every 30 s) — `nominal` while the queue drains, `degraded`
   when `pending > 0` or a primary is not listening, `critical` above 100 pending.
   A bot that is up but not applying writes is not healthy in the way this
