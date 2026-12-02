@@ -79,6 +79,22 @@ defmodule BotArmyPara.Journal.ReplayTest do
     end
   end
 
+  describe "the queue wiring" do
+    test "the delivery subject does not live inside the stream it drains" do
+      # NATS refuses a consumer whose deliver subject matches its stream
+      # (err_code 10081, "deliver subject forms a cycle"): the worker would feed
+      # itself. This shipped once; the assertion is here so it cannot again.
+      deliver = BotArmyPara.Journal.Worker.deliver_subject()
+      refute String.starts_with?(deliver, "para.journal.")
+      assert deliver == "para.work.journal"
+    end
+
+    test "the filter is the journal's record subject, not the whole stream" do
+      assert BotArmyPara.Journal.Worker.filter_subject() == BotArmyPara.Journal.record_subject()
+      assert BotArmyPara.Journal.Worker.durable() == "para_worker"
+    end
+  end
+
   describe "position in the stream" do
     test "the stream sequence is read from the ack subject" do
       assert Replay.stream_seq(entry("para.fs.write", "{}")) == 42

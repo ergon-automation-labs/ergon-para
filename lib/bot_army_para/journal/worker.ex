@@ -5,7 +5,7 @@ defmodule BotArmyPara.Journal.Worker do
   ## The loop
 
   A durable push consumer (`para_worker`) sits on `PARA_JOURNAL`, filtered to
-  `para.journal.req`, delivering to `para.journal.work`. The consumer's position
+  `para.journal.req`, delivering to `para.work.journal`. The consumer's position
   is on the server, so "where we got to" survives a restart: the bot comes back,
   receives everything it never acknowledged, and applies it.
 
@@ -52,7 +52,11 @@ defmodule BotArmyPara.Journal.Worker do
   alias BotArmyPara.Journal
   alias BotArmyPara.Journal.Replay
 
-  @deliver_subject "para.journal.work"
+  # The delivery subject must sit OUTSIDE the stream's own subjects: delivering
+  # into the stream would make the consumer feed itself, and NATS refuses it
+  # ("consumer deliver subject forms a cycle", err_code 10081) — which is how
+  # this constant was found.
+  @deliver_subject "para.work.journal"
   @durable "para_worker"
   @ack_wait_ns 30_000_000_000
   @max_deliver 5
@@ -61,6 +65,15 @@ defmodule BotArmyPara.Journal.Worker do
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
+
+  @doc "Where the consumer pushes entries. Outside the stream's own subjects."
+  def deliver_subject, do: @deliver_subject
+
+  @doc "The journal subject this consumer drains."
+  def filter_subject, do: Journal.record_subject()
+
+  @doc "The durable consumer's name on the server."
+  def durable, do: @durable
 
   @doc "Called by the consumer when leader election settles."
   def role_changed(role) when role in [:primary, :standby] do
@@ -150,7 +163,7 @@ defmodule BotArmyPara.Journal.Worker do
   defp ensure_consumer(conn) do
     with :ok <- Journal.ensure(conn) do
       JetStream.ensure_consumer(conn, Journal.stream_name(), @durable,
-        deliver_subject: @deliver_subject,
+        deliver_subject: deliver_subject(),
         filter_subject: Journal.record_subject(),
         deliver_policy: :new,
         ack_policy: :explicit,
