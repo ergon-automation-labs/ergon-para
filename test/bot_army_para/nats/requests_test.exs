@@ -48,7 +48,7 @@ defmodule BotArmyPara.NATS.RequestsTest do
 
     handler = fn _msg, _conn ->
       send(test_pid, :started)
-      Process.sleep(300)
+      Process.sleep(800)
       send(test_pid, :finished)
     end
 
@@ -57,10 +57,13 @@ defmodule BotArmyPara.NATS.RequestsTest do
         Requests.dispatch(msg(), :conn, supervisor: sup, journal: Recorder, handler: handler)
       end)
 
-    assert elapsed_us < 100_000, "dispatch blocked for #{elapsed_us}us"
+    # 250ms against an 800ms handler: the assertion is about not waiting, not
+    # about a stopwatch. The old 100ms bound flaked once in six full-suite runs
+    # when the machine was busy compiling.
+    assert elapsed_us < 250_000, "dispatch blocked for #{elapsed_us}us"
     assert_received :started
     refute_received :finished
-    assert_receive :finished, 1_000
+    assert_receive :finished, 3_000
   end
 
   test "the handler still gets the message and the connection", %{sup: sup} do
