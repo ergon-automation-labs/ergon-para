@@ -60,6 +60,14 @@ Parking appends is the point: a duplicated note is a real cost. Parking every
 append would be a worse bug than a duplicate, which is why the first delivery is
 never judged.
 
+**Limits, stated plainly.** A handler slower than `ack_wait` (30 s) can be
+redelivered while it is still running; for an idempotent write that is harmless,
+for an append it surfaces as a parked duplicate-looking notice. After
+`max_deliver` (5) the server stops handing an entry out and it sits unacked —
+visible as `num_pending > 0` on `$JS.API.CONSUMER.INFO.PARA_JOURNAL.para_worker`,
+which is the number to watch. Nothing rewrites a file to a previous state: this
+replays *requests*, it does not undo them.
+
 Reads stay on the fast path (task, no journal at all): losing a read costs a
 retry and no data, and a journaled read would be executed a second time by the
 worker.
