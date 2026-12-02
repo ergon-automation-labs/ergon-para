@@ -20,9 +20,20 @@ defmodule BotArmyPara.Journal.Replay do
   | `para.auth.get_write_token` | yes | hands out the same token |
   | anything else | no | unknown means not idempotent until proven otherwise |
 
-  A non-replayable entry is not dropped silently: it goes to `dlq.para` with the
-  reason, so a human can apply it by hand. "Lost" and "parked with an address"
-  are different failures, and only the first one is invisible.
+  ## First delivery is not a replay
+
+  An append is applied exactly once and never twice. The first delivery of an
+  entry is the original request and runs normally — otherwise captures would
+  stop working entirely, which is a worse bug than a duplicate. Only a
+  *redelivery* (the server handing back an entry nobody acknowledged) is treated
+  as a replay, and `policy/3` decides what that means:
+
+  - idempotent writes and reads: apply again;
+  - appends: park on `para.journal.parked` with the reason, the stream
+    sequence, and the body, so the entry can be applied by hand.
+
+  "Lost" and "parked with an address" are different failures, and only the first
+  one is invisible.
   """
 
   @read_only ~w(
@@ -42,6 +53,21 @@ defmodule BotArmyPara.Journal.Replay do
   end
 
   def mutating?(_), do: false
+
+  @doc """
+  What to do with a delivered entry.
+
+  `delivery_count` is the server's count of how many times this entry has been
+  handed out; 1 means it has never been processed before, so it is the request
+  itself, not a replay.
+  """
+  def policy(subject, body, delivery_count \\ 1) do
+    cond do
+      delivery_count <= 1 -> :apply
+      replayable?(subject, body) -> :apply
+      true -> :park
+    end
+  end
 
   @doc """
   Can this entry be executed again without changing the result?
@@ -95,6 +121,25 @@ defmodule BotArmyPara.Journal.Replay do
   def request(_), do: nil
 
   @doc """
+  How many times the server has handed this entry out. `$JS.ACK` carries it as
+  the third field; anything that is not a JetStream delivery is a first delivery.
+  """
+  def delivery_count(%{reply_to: "$JS.ACK." <> rest}) do
+    case String.split(rest, ".") do
+      [_stream, _consumer, delivered | _] ->
+        case Integer.parse(delivered) do
+          {n, ""} -> n
+          _ -> 1
+        end
+
+      _ ->
+        1
+    end
+  end
+
+  def delivery_count(_), do: 1
+
+  @doc """
   The stream sequence of a delivered JetStream message, from its ack subject
   (`$JS.ACK.<stream>.<consumer>.<delivered>.<stream_seq>.<consumer_seq>.<ts>.<pending>`).
   """
@@ -113,7 +158,7 @@ defmodule BotArmyPara.Journal.Replay do
 
   def stream_seq(_), do: nil
 
-  @doc "The `dlq.para` payload for an entry that will not be replayed."
+  @doc "The parked-entry payload: what it was, why it stopped, and the body to apply."
   def dlq_payload(msg, reason) do
     request = request(msg) || %{topic: nil, reply_to: nil}
 
@@ -122,6 +167,10 @@ defmodule BotArmyPara.Journal.Replay do
       "subject" => request.topic,
       "reply_to" => request.reply_to,
       "stream_seq" => stream_seq(msg),
+      "delivery_count" => delivery_count(msg),
+      # The body travels with the notice: a parked entry a human cannot apply is
+      # just a slower loss.
+      "body" => msg.body,
       "bytes" => byte_size(msg.body || ""),
       "at" => DateTime.utc_now() |> DateTime.to_iso8601(),
       "parked_by" => "para"

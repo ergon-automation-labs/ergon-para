@@ -39,6 +39,30 @@ Two things happen to every request, in this order:
    so one slow read no longer delays every request behind it. A saturated
    supervisor answers `unavailable` immediately instead of going quiet.
 
+## Writes are applied from the journal, twice if needed
+
+`para.fs.write`, `para.capture.append` and `para.note.route` are journaled and
+answered by `BotArmyPara.Journal.Worker` — a durable push consumer
+(`para_worker`) that acknowledges an entry **after** the write landed. A bot
+that dies mid-write therefore leaves the entry unacknowledged, and JetStream
+hands it back on restart. Recovery is a consequence of where the ack happens,
+not a separate repair job.
+
+`BotArmyPara.Journal.Replay.policy/3` decides what a delivered entry means:
+
+- first delivery → apply, whatever it is (that is the request);
+- redelivery of an idempotent write (`mode: "write"`) or a read → apply again;
+- redelivery of an append (`mode: "append"`, `para.capture.append`,
+  `para.note.route`) → park on `para.journal.parked`, inside the stream, with
+  the reason and the body.
+
+Parking appends is the point: a duplicated note is a real cost. Parking every
+append would be a worse bug than a duplicate, which is why the first delivery is
+never judged.
+
+Reads stay on the fast path (journal + task, no queue): losing a read costs a
+retry and no data.
+
 Order between two concurrent requests to the same file is **not** promised;
 every current caller is synchronous request/reply, so none of them notice.
 Read a journal entry back with `nats stream view PARA_JOURNAL --last 5`

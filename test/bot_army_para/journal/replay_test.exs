@@ -79,6 +79,30 @@ defmodule BotArmyPara.Journal.ReplayTest do
     end
   end
 
+  describe "first delivery versus replay" do
+    test "a first delivery of an append applies — it is the request, not a replay" do
+      assert Replay.policy("para.capture.append", ~s({"text":"idea"})) == :apply
+      assert Replay.policy("para.fs.write", ~s({"mode":"append","content":"x"})) == :apply
+    end
+
+    test "a redelivered append is parked instead of landing twice" do
+      assert Replay.policy("para.capture.append", ~s({"text":"idea"}), 2) == :park
+      assert Replay.policy("para.fs.write", ~s({"mode":"append","content":"x"}), 3) == :park
+    end
+
+    test "a redelivered idempotent write or read is applied again" do
+      assert Replay.policy("para.fs.write", ~s({"content":"x"}), 2) == :apply
+      assert Replay.policy("para.fs.read", "{}", 4) == :apply
+    end
+
+    test "the delivery count comes from the third field of the ack subject" do
+      msg = %{reply_to: "$JS.ACK.PARA_JOURNAL.para_worker.3.42.3.0.0"}
+      assert Replay.delivery_count(msg) == 3
+      assert Replay.delivery_count(%{reply_to: "_INBOX.x"}) == 1
+      assert Replay.delivery_count(%{}) == 1
+    end
+  end
+
   describe "the queue wiring" do
     test "the delivery subject does not live inside the stream it drains" do
       # NATS refuses a consumer whose deliver subject matches its stream
@@ -87,6 +111,14 @@ defmodule BotArmyPara.Journal.ReplayTest do
       deliver = BotArmyPara.Journal.Worker.deliver_subject()
       refute String.starts_with?(deliver, "para.journal.")
       assert deliver == "para.work.journal"
+    end
+
+    test "parked entries land inside the stream, not on a subject nobody reads" do
+      # dlq.para was captured by no stream, so parking there dropped the entry —
+      # which is the exact failure the park was supposed to prevent.
+      park = BotArmyPara.Journal.Worker.park_subject()
+      assert String.starts_with?(park, "para.journal.")
+      refute park == BotArmyPara.Journal.record_subject()
     end
 
     test "the filter is the journal's record subject, not the whole stream" do
@@ -118,6 +150,8 @@ defmodule BotArmyPara.Journal.ReplayTest do
       assert payload["reply_to"] == "_INBOX.c"
       assert payload["reason"] == "not idempotent"
       assert payload["stream_seq"] == 42
+      assert payload["body"] == ~s({"text":"hi"})
+      assert payload["delivery_count"] == 1
       assert payload["bytes"] == 13
       assert payload["parked_by"] == "para"
       assert {:ok, _, _} = DateTime.from_iso8601(payload["at"])

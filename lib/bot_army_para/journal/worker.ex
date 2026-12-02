@@ -19,13 +19,17 @@ defmodule BotArmyPara.Journal.Worker do
   At-least-once means "may happen twice". `BotArmyPara.Journal.Replay` decides
   whether a second application is harmless:
 
-  - idempotent writes (`mode: "write"`) and reads — replayed;
-  - appends (`para.capture.append`, `para.note.route`, `mode: "append"`) — not
-    replayed, parked on `dlq.para` with the reason.
+  - a **first** delivery always applies, whatever it is — that is the request;
+  - a **redelivery** of an idempotent write (`mode: "write"`) or a read is
+    applied again;
+  - a **redelivery** of an append (`para.capture.append`, `para.note.route`,
+    `mode: "append"`) is parked on `para.journal.parked` with the reason and
+    the body.
 
-  Parking is deliberate. A duplicated note is a real cost and a silent duplicate
-  is worse than a visible queue, so append-type work waits for a human instead of
-  being re-applied blindly.
+  That distinction is the whole trick. Parking every append would break captures
+  the moment this shipped (it did, for two writes, before `delivery_count` was
+  read); re-applying them blindly would duplicate notes. Only a redelivery is a
+  replay, and only a replay is judged.
 
   ## Where it starts
 
@@ -60,7 +64,11 @@ defmodule BotArmyPara.Journal.Worker do
   @durable "para_worker"
   @ack_wait_ns 30_000_000_000
   @max_deliver 5
-  @dlq_subject "dlq.para"
+  # Parked entries go back into the journal stream, not to `dlq.para`: no stream
+  # captured that subject, so parking there was a slower way of dropping the
+  # entry. The worker's consumer filters on `para.journal.req`, so a parked entry
+  # is stored and readable but never executed.
+  @park_subject "para.journal.parked"
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -71,6 +79,9 @@ defmodule BotArmyPara.Journal.Worker do
 
   @doc "The journal subject this consumer drains."
   def filter_subject, do: Journal.record_subject()
+
+  @doc "Where un-replayable redeliveries are parked. Must be captured by the stream."
+  def park_subject, do: @park_subject
 
   @doc "The durable consumer's name on the server."
   def durable, do: @durable
@@ -183,15 +194,22 @@ defmodule BotArmyPara.Journal.Worker do
   defp run(msg, conn) do
     case Replay.request(msg) do
       nil ->
-        Logger.warning("journal entry with no x-para-subject parked on #{@dlq_subject}")
+        Logger.warning("journal entry with no x-para-subject parked on #{@park_subject}")
         park(conn, msg, "missing x-para-subject")
 
       %{topic: subject, body: body} = request ->
-        if Replay.replayable?(subject, body) do
-          execute(msg, request, conn)
-        else
-          Logger.info("journal entry #{subject} is not idempotent — parked on #{@dlq_subject}")
-          park(conn, msg, "not idempotent: #{subject}")
+        case Replay.policy(subject, body, Replay.delivery_count(msg)) do
+          :apply ->
+            execute(msg, request, conn)
+
+          :park ->
+            Logger.info("redelivered #{subject} is not idempotent — parked on #{@park_subject}")
+
+            park(
+              conn,
+              msg,
+              "redelivery ##{Replay.delivery_count(msg)} of a non-idempotent #{subject}"
+            )
         end
     end
   end
@@ -233,7 +251,7 @@ defmodule BotArmyPara.Journal.Worker do
     payload = Replay.dlq_payload(msg, reason) |> Jason.encode!()
 
     if conn do
-      Gnat.pub(conn, @dlq_subject, payload, headers: [{"x-dlq-source", "para.journal"}])
+      Gnat.pub(conn, @park_subject, payload, headers: [{"x-dlq-source", "para.journal"}])
     end
 
     JetStream.ack(msg)
