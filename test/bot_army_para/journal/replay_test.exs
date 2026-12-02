@@ -138,6 +138,22 @@ defmodule BotArmyPara.Journal.ReplayTest do
     end
   end
 
+  describe "dispatch: what counts as a journal entry" do
+    test "the delivery subject and the record subject are both entries" do
+      # JetStream hands the message over on para.work.journal but keeps the
+      # subject it was published to. Matching only one name silently dropped
+      # every entry in 0.4.0-0.4.3 while the server kept redelivering it.
+      assert BotArmyPara.Journal.Worker.entry_topic?(BotArmyPara.Journal.Worker.deliver_subject())
+      assert BotArmyPara.Journal.Worker.entry_topic?(BotArmyPara.Journal.record_subject())
+    end
+
+    test "a diagnostics question is not an entry" do
+      refute BotArmyPara.Journal.Worker.entry_topic?(BotArmyPara.Journal.Diagnostics.stats_subject())
+      refute BotArmyPara.Journal.Worker.entry_topic?(BotArmyPara.Journal.Diagnostics.parked_subject())
+      refute BotArmyPara.Journal.Worker.entry_topic?("para.fs.write")
+    end
+  end
+
   describe "position in the stream" do
     test "the stream sequence is read from the ack subject" do
       assert Replay.stream_seq(entry("para.fs.write", "{}")) == 42

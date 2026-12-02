@@ -157,7 +157,7 @@ defmodule BotArmyPara.Journal.Worker do
   # and the ack must wait for it, so both live in the task.
   def handle_info({:msg, msg}, state) do
     cond do
-      msg.topic == @deliver_subject ->
+      entry_topic?(msg.topic) ->
         run(msg, state.conn)
 
       msg.topic == Diagnostics.stats_subject() ->
@@ -190,6 +190,17 @@ defmodule BotArmyPara.Journal.Worker do
   end
 
   def handle_info(_other, state), do: {:noreply, state}
+
+  @doc """
+  Is this message one of the journal's own entries?
+
+  JetStream delivers on `para.work.journal` but the message's subject is the one
+  it was published to — `para.journal.req`. Matching only the delivery subject
+  made every entry fall through the dispatch and vanish while the server kept
+  delivering it: the ack never came, `pending` stayed 0, and the health signal
+  was happy. Accept both names.
+  """
+  def entry_topic?(topic), do: topic in [@deliver_subject, Journal.record_subject()]
 
   defp role do
     BotArmyPara.NATS.Consumer.role()
