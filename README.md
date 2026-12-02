@@ -18,11 +18,39 @@ writes at a time.
 | `para.auth.get_write_token` | request | obtain a write token |
 | `para.system.config` | request | service configuration |
 
+## A request is journaled, then answered in a task
+
+Two things happen to every request, in this order:
+
+1. **Journaled.** It is published to the `PARA_JOURNAL` JetStream stream
+   (`para.journal.req`, 30 days, file storage) with `x-para-subject`,
+   `x-para-reply-to`, `x-para-node` and `x-para-at` headers. Core NATS
+   request/reply loses a request completely if the bot is restarting or
+   busy — the caller only sees a timeout and the write never happened
+   anywhere. The journal means the intent is on disk even when the answer
+   is not. Recording is **best effort**: if JetStream is unavailable the
+   request is still served, because an audit trail must not become a new
+   single point of failure. The entry goes to its own subject, so a stored
+   request can never echo back and execute twice.
+
+2. **Dispatched.** It is handed to a task under
+   `BotArmyPara.RequestTaskSupervisor` (max 50), which runs the handler and
+   publishes the reply. The consumer GenServer never touches the filesystem,
+   so one slow read no longer delays every request behind it. A saturated
+   supervisor answers `unavailable` immediately instead of going quiet.
+
+Order between two concurrent requests to the same file is **not** promised;
+every current caller is synchronous request/reply, so none of them notice.
+Read a journal entry back with `nats stream view PARA_JOURNAL --last 5`
+(read-only; the write path is the subjects above).
+
 ## Architecture
 
 - `para_fs` — safe writes (atomic, prefix-gated, size-capped)
 - `para_notes` — note routing
 - `search_worker` — filesystem search
+- `nats/requests` — journal + task dispatch for every request
+- `journal` — the durable request record (`PARA_JOURNAL`)
 - `nats/consumer` — registrations + handlers; leader election via
   `PARA_NODE_ROLE` (standby→primary flip re-registers)
 - `pulse_publisher` — `system.health` pulses
