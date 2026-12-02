@@ -161,15 +161,31 @@ defmodule BotArmyPara.Journal.Worker do
         run(msg, state.conn)
 
       msg.topic == Diagnostics.stats_subject() ->
-        reply(msg, state.conn, stats_payload(state))
+        # Answering asks the server a question. Doing that here would block the
+        # same mailbox that delivers journal entries — this worker once spent
+        # its life waiting on its own diagnostics and applied nothing.
+        reply_in_task(msg, state.conn, fn -> stats_payload(state) end)
 
       msg.topic == Diagnostics.parked_subject() ->
-        reply(msg, state.conn, parked_payload(msg, state.conn))
+        reply_in_task(msg, state.conn, fn -> parked_payload(msg, state.conn) end)
 
       true ->
         :ok
     end
 
+    {:noreply, state}
+  end
+
+  def handle_info({:journal_stats, {:ok, stats}}, state) do
+    {:noreply, %{state | stats: stats, stats_at: DateTime.utc_now()}}
+  end
+
+  # Keep the last good sample: a brief timeout must not read as an empty queue.
+  def handle_info({:journal_stats, {:error, _reason}}, state), do: {:noreply, state}
+
+  # A diagnostics answer computed off the mailbox comes back here to be sent.
+  def handle_info({:diagnostic_reply, msg, payload}, state) do
+    reply(msg, state.conn, payload)
     {:noreply, state}
   end
 
@@ -329,14 +345,19 @@ defmodule BotArmyPara.Journal.Worker do
     {:reply, Map.put(payload, :signal, signal(payload)), state}
   end
 
+  # Sampling depth is a network round trip. It runs in a task and comes back as
+  # a message, so a slow server costs a sample, never a delivered entry.
   defp refresh_stats(%{conn: nil} = state), do: state
 
   defp refresh_stats(state) do
-    case Diagnostics.stats(state.conn) do
-      {:ok, stats} -> %{state | stats: stats, stats_at: DateTime.utc_now()}
-      # Keep the last good sample: a brief timeout must not read as an empty queue.
-      {:error, _reason} -> state
-    end
+    conn = state.conn
+    parent = self()
+
+    Task.Supervisor.start_child(BotArmyPara.RequestTaskSupervisor, fn ->
+      send(parent, {:journal_stats, Diagnostics.stats(conn)})
+    end)
+
+    state
   end
 
   defp stats_payload(state) do
@@ -363,13 +384,23 @@ defmodule BotArmyPara.Journal.Worker do
     end
   end
 
-  defp reply(%{reply_to: nil}, _conn, _payload), do: :ok
+  defp reply_in_task(msg, _conn, fun) do
+    parent = self()
+
+    Task.Supervisor.start_child(BotArmyPara.RequestTaskSupervisor, fn ->
+      send(parent, {:diagnostic_reply, msg, fun.()})
+    end)
+
+    :ok
+  end
 
   defp reply(msg, conn, payload) when is_pid(conn) or is_atom(conn) do
     Gnat.pub(conn, msg.reply_to, Jason.encode!(payload))
   rescue
     error -> Logger.warning("could not answer #{msg.topic}: #{inspect(error)}")
   end
+
+  defp reply(%{reply_to: nil}, _conn, _payload), do: :ok
 
   defp reply(_msg, _conn, _payload), do: :ok
 end
