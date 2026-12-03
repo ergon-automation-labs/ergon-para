@@ -63,10 +63,13 @@ never judged.
 **Limits, stated plainly.** A handler slower than `ack_wait` (30 s) can be
 redelivered while it is still running; for an idempotent write that is harmless,
 for an append it surfaces as a parked duplicate-looking notice. After
-`max_deliver` (5) the server stops handing an entry out and it sits unacked —
-which shows up as `pending > 0` in `make journal`, as `num_pending` on
-`$JS.API.CONSUMER.INFO.PARA_JOURNAL.para_worker`, and as `degraded` on the
-health beat. Nothing rewrites a file to a previous state: this
+`max_deliver` (5) the last failure is parked on `para.journal.parked` with its
+reason, its body and the delivery number instead of being dropped — so the
+delivery limit is no longer a place where an entry disappears, and an entry that
+finds no worker slot on its final delivery parks the same way. What is left is
+visible: `pending > 0` in `make journal`, `num_pending` on
+`$JS.API.CONSUMER.INFO.PARA_JOURNAL.para_worker`, `degraded` on the health beat,
+and a non-zero parked count. Nothing rewrites a file to a previous state: this
 replays *requests*, it does not undo them.
 
 Reads stay on the fast path (task, no journal at all): losing a read costs a
