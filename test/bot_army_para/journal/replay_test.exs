@@ -148,8 +148,14 @@ defmodule BotArmyPara.Journal.ReplayTest do
     end
 
     test "a diagnostics question is not an entry" do
-      refute BotArmyPara.Journal.Worker.entry_topic?(BotArmyPara.Journal.Diagnostics.stats_subject())
-      refute BotArmyPara.Journal.Worker.entry_topic?(BotArmyPara.Journal.Diagnostics.parked_subject())
+      refute BotArmyPara.Journal.Worker.entry_topic?(
+               BotArmyPara.Journal.Diagnostics.stats_subject()
+             )
+
+      refute BotArmyPara.Journal.Worker.entry_topic?(
+               BotArmyPara.Journal.Diagnostics.parked_subject()
+             )
+
       refute BotArmyPara.Journal.Worker.entry_topic?("para.fs.write")
     end
   end
@@ -182,6 +188,24 @@ defmodule BotArmyPara.Journal.ReplayTest do
       assert payload["bytes"] == 13
       assert payload["parked_by"] == "para"
       assert {:ok, _, _} = DateTime.from_iso8601(payload["at"])
+    end
+  end
+
+  describe "the last delivery" do
+    # The server stops redelivering at max_deliver and says nothing about it, so
+    # a final failure that only nacks is a silent loss. The worker asks this
+    # question before it decides between nack and park.
+    test "parking is asked for on the delivery the server will not repeat" do
+      refute Replay.exhausted?(1, 5)
+      refute Replay.exhausted?(4, 5)
+      assert Replay.exhausted?(5, 5)
+    end
+
+    test "a delivery beyond the configured limit still parks rather than waiting" do
+      # A consumer reconfigured to a smaller limit must park on the delivery it
+      # is given; waiting for a count it will never see is the old bug again.
+      assert Replay.exhausted?(6, 5)
+      assert Replay.exhausted?(4, 3)
     end
   end
 end

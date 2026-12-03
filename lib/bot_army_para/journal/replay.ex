@@ -177,6 +177,19 @@ defmodule BotArmyPara.Journal.Replay do
     }
   end
 
+  @doc """
+  Has this delivery used the last attempt the consumer will grant?
+
+  The server stops redelivering at `max_deliver`, and nothing after that nack
+  arrives at this process — so a final failure must be parked here or it is
+  simply gone. `>=` rather than `==`: a consumer reconfigured with a smaller
+  limit must still park on the delivery it is given, not wait for a number it
+  will never see.
+  """
+  def exhausted?(delivery_count, max_deliver)
+      when is_integer(delivery_count) and is_integer(max_deliver),
+      do: delivery_count >= max_deliver
+
   @doc false
   def headers(%{headers: headers}) when is_list(headers) do
     Map.new(headers, fn {k, v} -> {String.downcase(to_string(k)), to_string(v)} end)

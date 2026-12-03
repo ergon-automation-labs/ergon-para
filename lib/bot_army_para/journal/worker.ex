@@ -12,7 +12,8 @@ defmodule BotArmyPara.Journal.Worker do
   Each delivered entry is run in a task (never inline), and acknowledged **after**
   the handler finished. If the process dies mid-write, the ack never happens and
   the server redelivers after `ack_wait`. If the handler fails, the entry is
-  nacked and retried up to `max_deliver` times.
+  nacked and retried up to `max_deliver` times; on the last failure it is parked
+  on `para.journal.parked` with the reason and the body instead of being dropped.
 
   ## What keeps a replay from doing damage
 
@@ -286,11 +287,20 @@ defmodule BotArmyPara.Journal.Worker do
         :ok
 
       {:error, reason} ->
-        # No worker slot: leave the entry unacknowledged so the server redelivers
-        # it rather than dropping it.
-        Logger.warning(
-          "journal worker saturated, leaving entry for redelivery: #{inspect(reason)}"
-        )
+        # No worker slot: the entry is left unacknowledged so the server
+        # redelivers it rather than dropping it — except on the last delivery,
+        # where redelivery is exactly what will not happen.
+        if Replay.exhausted?(Replay.delivery_count(msg), @max_deliver) do
+          Logger.warning(
+            "journal worker saturated on final delivery, parking: #{inspect(reason)}"
+          )
+
+          park(conn, msg, "no worker slot on delivery #{@max_deliver}: #{inspect(reason)}")
+        else
+          Logger.warning(
+            "journal worker saturated, leaving entry for redelivery: #{inspect(reason)}"
+          )
+        end
     end
   end
 
@@ -301,11 +311,28 @@ defmodule BotArmyPara.Journal.Worker do
         Logger.info("journal entry applied: #{request.topic}")
 
       {:error, reason} ->
-        Logger.warning(
-          "journal entry failed, asking for redelivery: #{request.topic} #{inspect(reason)}"
-        )
+        fail(msg, request, reason, conn)
+    end
+  end
 
-        JetStream.nack(msg)
+  # A nack is the true statement about a failed handler, and the server answers
+  # it by redelivering — until `max_deliver`. After that the answer is nothing at
+  # all, so the last failure has to become an artifact here.
+  defp fail(msg, request, reason, conn) do
+    delivered = Replay.delivery_count(msg)
+
+    if Replay.exhausted?(delivered, @max_deliver) do
+      Logger.warning(
+        "journal entry exhausted #{@max_deliver} deliveries, parking: #{request.topic} #{inspect(reason)}"
+      )
+
+      park(conn, msg, "failed on delivery #{delivered} of #{@max_deliver}: #{inspect(reason)}")
+    else
+      Logger.warning(
+        "journal entry failed, asking for redelivery: #{request.topic} #{inspect(reason)}"
+      )
+
+      JetStream.nack(msg)
     end
   end
 
@@ -318,7 +345,14 @@ defmodule BotArmyPara.Journal.Worker do
 
     JetStream.ack(msg)
   rescue
-    error -> Logger.warning("could not park journal entry: #{inspect(error)}")
+    # Gnat's publish is asynchronous and reports nothing through its return, so a
+    # raise here is the only signal we get. Do not ack: a redelivery can still
+    # apply it or park it again. On the last delivery this is a loss, and the log
+    # says so rather than pretending the park happened.
+    error ->
+      Logger.error(
+        "could not park journal entry, not acked: #{inspect(error)} #{inspect(reason)}"
+      )
   end
 
   @doc """
