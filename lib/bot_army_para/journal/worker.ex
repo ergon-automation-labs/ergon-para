@@ -304,8 +304,14 @@ defmodule BotArmyPara.Journal.Worker do
     end
   end
 
+  @doc false
+  # The entry point a delivered message takes. Public so the park path can be
+  # driven through the real ack/nack/park code without a broker; nothing else
+  # calls it.
+  def handle_entry(msg, conn), do: run(msg, conn)
+
   defp finish(msg, request, conn) do
-    case BotArmyPara.NATS.Consumer.run_request(request, conn) do
+    case run_request(request, conn) do
       :ok ->
         JetStream.ack(msg)
         Logger.info("journal entry applied: #{request.topic}")
@@ -313,6 +319,19 @@ defmodule BotArmyPara.Journal.Worker do
       {:error, reason} ->
         fail(msg, request, reason, conn)
     end
+  end
+
+  # Which function runs a request is read once per entry so a test can pass a
+  # failing handler through the real retry path. Production never sets it.
+  defp run_request(request, conn) do
+    runner =
+      Application.get_env(
+        :bot_army_para,
+        :request_runner,
+        &BotArmyPara.NATS.Consumer.run_request/2
+      )
+
+    runner.(request, conn)
   end
 
   # A nack is the true statement about a failed handler, and the server answers
