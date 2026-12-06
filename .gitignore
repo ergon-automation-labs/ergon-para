@@ -28,3 +28,9 @@ _build_cursor_test/
 
 # runtime publish/validation state markers (never commit)
 .release-published
+
+.version_for_pre_push
+
+.compile-hash
+
+__pycache__/
