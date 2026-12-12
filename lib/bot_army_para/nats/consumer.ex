@@ -350,7 +350,11 @@ defmodule BotArmyPara.NATS.Consumer do
 
   defp reply_crash(conn, reply_to, reason) do
     if conn && reply_to do
-      Gnat.pub(conn, reply_to, Reply.error("request crashed: #{inspect(reason)}", :internal_error))
+      Gnat.pub(
+        conn,
+        reply_to,
+        Reply.error("request crashed: #{inspect(reason)}", :internal_error)
+      )
     end
   end
 
@@ -578,7 +582,9 @@ defmodule BotArmyPara.NATS.Consumer do
   rescue
     error ->
       Logger.warning("health handler failed: #{inspect(error)}")
-      if state.conn, do: Gnat.pub(state.conn, msg.reply_to, Reply.error("health unavailable", :unavailable))
+
+      if state.conn,
+        do: Gnat.pub(state.conn, msg.reply_to, Reply.error("health unavailable", :unavailable))
   catch
     :exit, reason ->
       Logger.warning("health handler could not reach the journal worker: #{inspect(reason)}")
@@ -626,7 +632,7 @@ defmodule BotArmyPara.NATS.Consumer do
   @doc false
   def handle_para_auth_get_write_token(msg, state) do
     response =
-      case System.get_env("PARA_FS_WRITE_TOKEN") do
+      case System.get_env("PARA_FS_WRITE_TOKEN", "") do
         token when is_binary(token) and byte_size(token) > 0 ->
           Reply.ok(%{
             "write_token" => token,

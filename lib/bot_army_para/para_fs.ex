@@ -103,8 +103,8 @@ defmodule BotArmyPara.ParaFs do
     do: {:error, ~s(schema_version must be "1.0"), :validation_error}
 
   defp validate_auth_token(payload) do
-    case System.get_env("PARA_FS_WRITE_TOKEN") do
-      expected when is_binary(expected) and byte_size(expected) > 0 ->
+    case System.get_env("PARA_FS_WRITE_TOKEN", "") do
+      expected when byte_size(expected) > 0 ->
         case Map.get(payload, "auth_token") do
           sent when is_binary(sent) and byte_size(sent) > 0 ->
             if sent == expected do
@@ -117,12 +117,17 @@ defmodule BotArmyPara.ParaFs do
             {:error, "auth_token is required when PARA_FS_WRITE_TOKEN is configured", :auth_error}
         end
 
-      _ ->
-        # No token configured — auth is not required. Mirrors
-        # para.auth.get_write_token's auth_required: false / write_token: null
-        # response, so clients that omit auth_token when the server hands out
-        # no token keep working. Clients that echo a token they fetched are
-        # also fine here (the server ignores it when auth is off).
+      "" ->
+        # No token configured — every write on this bus is public. That is the
+        # current arrangement, not an accident of a nil branch: no node's pillar
+        # sets PARA_FS_WRITE_TOKEN, and para.auth.get_write_token answers
+        # auth_required: false on air today. Stated here so the gate can see it
+        # and so the next reader does not have to infer it from the absence.
+        #
+        # Closing this door means putting a token in the node secrets AND in the
+        # plist env AND in every writer (pi agents, bridge, surfaces), which is a
+        # fleet change, not a default. Tracked as an open decision, not fixed here.
+        # Clients that omit auth_token keep working either way.
         :ok
     end
   end
@@ -420,7 +425,16 @@ defmodule BotArmyPara.ParaFs do
     end)
   end
 
-  defp recurse_subdirs(_names, _dir, _query, _pattern, _scope, _search_content, _para_root, accumulated)
+  defp recurse_subdirs(
+         _names,
+         _dir,
+         _query,
+         _pattern,
+         _scope,
+         _search_content,
+         _para_root,
+         accumulated
+       )
        when length(accumulated) >= 100 do
     accumulated
   end
