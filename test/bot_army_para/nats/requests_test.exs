@@ -61,7 +61,10 @@ defmodule BotArmyPara.NATS.RequestsTest do
     # about a stopwatch. The old 100ms bound flaked once in six full-suite runs
     # when the machine was busy compiling.
     assert elapsed_us < 250_000, "dispatch blocked for #{elapsed_us}us"
-    assert_received :started
+    # `assert_received` asks the mailbox now; a task the supervisor just started
+    # may not have run yet, which flaked a full-suite run on 2026-12-20. The bound
+    # above is what proves dispatch did not wait, so this can afford to wait too.
+    assert_receive :started, 1_000
     refute_received :finished
     assert_receive :finished, 3_000
   end
