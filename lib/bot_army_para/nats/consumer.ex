@@ -27,6 +27,14 @@ defmodule BotArmyPara.NATS.Consumer do
   # otherwise both answer the same request and race for whichever reply lands
   # first. Node-suffixed variants (e.g. para.fs.search.mini) are for callers
   # that deliberately target one node and stay subscribed regardless of role.
+  # Subjects that only one machine can honestly answer, because they drive hardware
+  # attached to it. `HANDHELD_NODE` names the owner (default `air`). Measured
+  # 2026-12-20: both para nodes believed they were primary, mini answered
+  # para.handheld.state, and its checkout path did not exist — a live switch that
+  # reported a missing file on the machine that owns the device. A node that cannot
+  # reach the handheld must not answer for it.
+  @local_subjects ["para.handheld.state", "para.handheld.switch"]
+
   @base_subjects [
     "para.fs.write",
     "para.fs.read",
@@ -156,7 +164,7 @@ defmodule BotArmyPara.NATS.Consumer do
         # deliberately target one node — always subscribed regardless of role.
         node_subjects =
           if node_suffix != "" do
-            Enum.map(@base_subjects, &"#{&1}.#{node_suffix}")
+            Enum.map(normal_subjects(), &"#{&1}.#{node_suffix}")
           else
             []
           end
@@ -170,7 +178,7 @@ defmodule BotArmyPara.NATS.Consumer do
 
         base_subscriptions =
           if state.role == :primary do
-            subscribe_subjects(conn, @base_subjects)
+            subscribe_subjects(conn, normal_subjects())
           else
             Logger.info("Para consumer standby — not subscribing to base subjects")
             []
@@ -211,7 +219,7 @@ defmodule BotArmyPara.NATS.Consumer do
 
   def handle_cast({:leader_role_changed, :primary}, %{base_subscriptions: []} = state) do
     Logger.warning("Para consumer becoming PRIMARY — subscribing to base subjects")
-    base_subscriptions = subscribe_subjects(state.conn, @base_subjects)
+    base_subscriptions = subscribe_subjects(state.conn, normal_subjects())
 
     # Re-register now that we hold subscriptions: if the election resolved AFTER
     # the NATS-connect path ran, the connect-time register happened while we were
@@ -378,6 +386,28 @@ defmodule BotArmyPara.NATS.Consumer do
 
   # Strip .air or .mini suffix from topic to get the base subject,
   # e.g. "para.system.config.air" -> "para.system.config".
+  @doc """
+  Which base subjects this node may answer.
+
+  Everything except the device-bound ones, plus those when this node is the one
+  the device is attached to. Pure, so the rule is testable without a broker.
+  """
+  def base_subjects_for(node, handheld_node \\ handheld_node()) do
+    Enum.filter(@base_subjects, fn subject ->
+      subject not in @local_subjects or node == handheld_node
+    end)
+  end
+
+  @doc "The node that owns the handheld device (`HANDHELD_NODE`, default `air`)."
+  def handheld_node do
+    System.get_env("HANDHELD_NODE") ||
+      Application.get_env(:bot_army_para, :handheld_node, "air")
+  end
+
+  defp local_node, do: System.get_env("PARA_SYSTEM_NODE", "")
+
+  defp normal_subjects, do: base_subjects_for(local_node())
+
   defp normalize_subject(topic) do
     topic
     |> String.replace_suffix(".air", "")
