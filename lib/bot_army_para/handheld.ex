@@ -105,15 +105,9 @@ defmodule BotArmyPara.Handheld do
             }
         end
 
-      {out, status} ->
-        %{
-          "name" => name,
-          "known" => false,
-          "state" => "unknown",
-          "lines" => lines(out),
-          "error" => "#{name} read exited #{status}"
-        }
-
+      # `{:error, reason}` is also a two-tuple, so it is matched first: when it
+      # was second, a failed run matched `{out, status}` and interpolated an
+      # exception struct, which raised instead of reporting.
       {:error, reason} ->
         %{
           "name" => name,
@@ -121,6 +115,15 @@ defmodule BotArmyPara.Handheld do
           "state" => "unknown",
           "lines" => [],
           "error" => inspect(reason)
+        }
+
+      {out, status} ->
+        %{
+          "name" => name,
+          "known" => false,
+          "state" => "unknown",
+          "lines" => lines(out),
+          "error" => "#{name} read exited #{status}"
         }
     end
   end
@@ -369,18 +372,27 @@ defmodule BotArmyPara.Handheld do
       Path.expand("~/code/elixir_bots/tools/llm-launcher/nova/nova.sh")
   end
 
-  # The seam's shape is `System.cmd/3`'s, deliberately: a fake that answers
-  # something the real call does not is a fake the tests cannot fail against.
+  # `System.cmd/3` has no `:timeout` — it raises ArgumentError on one, which is how
+  # this read failed on its first live call (`invalid option :timeout`) while the
+  # test suite passed, because the suite's fake never reached System.cmd. The
+  # deadline is therefore a Task's, and the seam keeps System.cmd's shape: a
+  # `{out, status}` tuple, or `{:error, reason}`.
   defp system_cmd(script, args, timeout) do
-    System.cmd("bash", [script | args],
-      stderr_to_stdout: true,
-      timeout: timeout,
-      env: [{"NOVA_ALLOW_UI", System.get_env("NOVA_ALLOW_UI", "0")}]
-    )
+    task =
+      Task.async(fn ->
+        System.cmd("bash", [script | args],
+          stderr_to_stdout: true,
+          env: [{"NOVA_ALLOW_UI", System.get_env("NOVA_ALLOW_UI", "0")}]
+        )
+      end)
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, reason} -> {:error, reason}
+      nil -> {:error, {:timeout, timeout}}
+    end
   rescue
     e -> {:error, e}
-  catch
-    :exit, reason -> {:error, reason}
   end
 
   # --- helpers -----------------------------------------------------------

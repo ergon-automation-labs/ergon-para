@@ -227,3 +227,53 @@ defmodule BotArmyPara.HandheldDoorTest do
     assert door("not json")["code"] == "validation_error"
   end
 end
+
+defmodule BotArmyPara.HandheldRealShellTest do
+  # The suite above fakes the seam, so it cannot catch a seam that is wrong. This
+  # one runs a real script through the real path: the first live call failed with
+  # `invalid option :timeout` — System.cmd has no timeout, and a fake never says so.
+  use ExUnit.Case, async: false
+
+  alias BotArmyPara.Handheld
+
+  setup do
+    dir = System.tmp_dir!()
+    id = System.unique_integer([:positive])
+    fast = Path.join(dir, "handheld-ok-#{id}.sh")
+    slow = Path.join(dir, "handheld-slow-#{id}.sh")
+
+    File.write!(fast, """
+    #!/bin/bash
+    echo '{"service":"on","parked":false}'
+    """)
+
+    File.write!(slow, """
+    #!/bin/bash
+    sleep 5
+    echo '{"service":"on","parked":false}'
+    """)
+
+    on_exit(fn ->
+      File.rm(fast)
+      File.rm(slow)
+    end)
+
+    start_supervised!(Handheld)
+    {:ok, fast: fast, slow: slow}
+  end
+
+  test "the real shell path answers inside its deadline", %{fast: fast} do
+    state = Handheld.read(script: fast)
+
+    assert Enum.all?(state["switches"], & &1["known"]), inspect(state["switches"])
+    assert Enum.map(state["switches"], & &1["state"]) == ["on", "off"]
+  end
+
+  test "a script that overruns says timeout, and does not wait for it", %{slow: slow} do
+    {micros, state} = :timer.tc(fn -> Handheld.read(script: slow, read_timeout: 200) end)
+
+    assert Enum.all?(state["switches"], &(&1["known"] == false))
+    assert Enum.all?(state["switches"], &(&1["error"] =~ "timeout"))
+    assert micros < 3_000_000
+  end
+end
