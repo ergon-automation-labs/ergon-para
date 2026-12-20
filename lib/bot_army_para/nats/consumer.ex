@@ -40,8 +40,8 @@ defmodule BotArmyPara.NATS.Consumer do
     # Handheld switches (Nova spare capacity, travel park). Primary only: the
     # device is on one machine, and this bot is the only one running as the
     # operator whose adb server owns it. See BotArmyPara.Handheld.
-    "ops.handheld.state",
-    "ops.handheld.switch",
+    "para.handheld.state",
+    "para.handheld.switch",
     # Fleet health check target (make verify-bot-nats BOT=para). Primary only,
     # like every other base subject: two answers to one request is a race.
     "bot.para.health"
@@ -96,17 +96,17 @@ defmodule BotArmyPara.NATS.Consumer do
         "Retrieve PARA write token for authenticated operations (bootstrap endpoint, no auth required)"
     },
     %{
-      subject: "ops.handheld.state",
+      subject: "para.handheld.state",
       type: :request_reply,
       description:
         "The two handheld switches as the verbs report them: nova (spare capacity) and travel (declared absence)"
     },
     %{
-      subject: "ops.handheld.switch",
+      subject: "para.handheld.switch",
       type: :request_reply,
       required: ["switch", "action"],
       description:
-        "Ask for a switch change; answers accepted, then read ops.handheld.state. switch=nova|travel, action=on|off|toggle|park|unpark"
+        "Ask for a switch change; answers accepted, then read para.handheld.state. switch=nova|travel, action=on|off|toggle|park|unpark"
     }
   ]
 
@@ -397,8 +397,8 @@ defmodule BotArmyPara.NATS.Consumer do
     "para.digest.generate" => :handle_para_digest_generate,
     "para.system.config" => :handle_para_system_config,
     "para.auth.get_write_token" => :handle_para_auth_get_write_token,
-    "ops.handheld.state" => :handle_handheld_state,
-    "ops.handheld.switch" => :handle_handheld_switch,
+    "para.handheld.state" => :handle_handheld_state,
+    "para.handheld.switch" => :handle_handheld_switch,
     "bot.para.health" => :handle_health
   }
 
@@ -589,7 +589,7 @@ defmodule BotArmyPara.NATS.Consumer do
   end
 
   @doc """
-  `ops.handheld.state` — both switches, read from the things that own them.
+  `para.handheld.state` — both switches, read from the things that own them.
 
   Answers even when a verb is unwell: a switch that cannot be read is `known:
   false` with the reason, never a missing row. A surface that draws only what it
@@ -600,7 +600,7 @@ defmodule BotArmyPara.NATS.Consumer do
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
   rescue
     error ->
-      Logger.warning("ops.handheld.state failed: #{inspect(error)}")
+      Logger.warning("para.handheld.state failed: #{inspect(error)}")
 
       if state.conn,
         do:
@@ -611,11 +611,11 @@ defmodule BotArmyPara.NATS.Consumer do
           )
   end
 
-  @doc "The reply for `ops.handheld.state`, without a connection."
+  @doc "The reply for `para.handheld.state`, without a connection."
   def handheld_state_reply, do: Reply.ok(BotArmyPara.Handheld.read())
 
   @doc """
-  `ops.handheld.switch` — accept, then poll `ops.handheld.state`.
+  `para.handheld.switch` — accept, then poll `para.handheld.state`.
 
   Refusals name what was refused: an unknown switch lists the switches it has, a
   missing field is `missing_fields` with `missing: ["until"]`, a date that is not
@@ -628,7 +628,7 @@ defmodule BotArmyPara.NATS.Consumer do
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
   rescue
     error ->
-      Logger.warning("ops.handheld.switch failed: #{inspect(error)}")
+      Logger.warning("para.handheld.switch failed: #{inspect(error)}")
 
       if state.conn,
         do:
@@ -640,7 +640,7 @@ defmodule BotArmyPara.NATS.Consumer do
   end
 
   @doc """
-  The reply for one `ops.handheld.switch` body, without a connection.
+  The reply for one `para.handheld.switch` body, without a connection.
 
   Split out so the refusals are testable by replaying a real request body: the bus
   is a transport, and a door whose refusals can only be tested through a broker is
@@ -661,7 +661,7 @@ defmodule BotArmyPara.NATS.Consumer do
         "action" => running["action"],
         "note" => running["note"],
         "started_at" => running["started_at"],
-        "then" => "read ops.handheld.state; last says what the verb printed"
+        "then" => "read para.handheld.state; last says what the verb printed"
       })
     else
       {:error, :invalid_json} ->
@@ -687,8 +687,8 @@ defmodule BotArmyPara.NATS.Consumer do
         {:ok, value}
 
       _ ->
-        {:error, :missing_fields, "ops.handheld.switch needs switch and action; missing: #{name}",
-         name}
+        {:error, :missing_fields,
+         "para.handheld.switch needs switch and action; missing: #{name}", name}
     end
   end
 

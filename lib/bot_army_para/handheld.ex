@@ -1,6 +1,6 @@
 defmodule BotArmyPara.Handheld do
   @moduledoc """
-  The handheld switches — `ops.handheld.state` and `ops.handheld.switch` — and why
+  The handheld switches — `para.handheld.state` and `para.handheld.switch` — and why
   they live in *this* bot.
 
   Two switches exist, and each is one verb plus one read:
@@ -14,23 +14,33 @@ defmodule BotArmyPara.Handheld do
   we declared are different facts, and a surface that guesses one from the other
   tells a person the wrong story about their own house.
 
+  ## Why the door is not under `ops.`
+
+  `ops.>` is a JetStream stream (`BUILD_HISTORY`, thirty-day retention) for events
+  nobody waits on. A request published there is *stored* and then delivered to
+  subscribers as a stored copy — without the caller's reply inbox — so the door
+  receives a message that has nowhere to answer and the caller reads a stream ack
+  instead of a reply. Measured 2026-12-20: `ops.handheld.state` took 347 µs of
+  BUILD_HISTORY and never answered; the same door under `para.` answered on the
+  first try. So `ops.*` carries events (a park, a census), and doors live in the
+  bot's own namespace.
+
   ## Why the door is here and not in sre
 
-  `ops.handheld.*` are facts about abby's machine: driving a USB device needs
+  The switches are facts about abby's machine: driving a USB device needs
   `adb` talking to *her* adb server (one server per host, and it refuses clients
   from another uid), and the Termux path types into a terminal that belongs to her
   session. sre runs as `bot_army` on air; its `adb` would either refuse to talk to
   the running server or fight it for the device. This bot is the only one on air
   that runs as `abby`, so it is the only one that can honestly promise the switch
-  works. The subjects are `ops.*` rather than `para.*` for that reason — they are
-  operator facts, not PARA file operations.
+  works. The subject namespace is the answering bot's, not the subject matter's.
 
   ## Accept, then poll
 
   A press that starts the model server types into Termux and covers the device's
   screen for ~20 s, and stopping a dozed VPN can take a minute more. A request
   door that held the caller for two minutes would be a door the tablet cannot
-  use, so `switch/3` accepts and returns at once; `ops.handheld.state` is the
+  use, so `switch/3` accepts and returns at once; `para.handheld.state` is the
   truth afterwards, and it reports `busy` while a verb runs and `last` (the verb's
   own last lines, and whether it exited 0) when one has finished. A caller never
   has to guess why a press did nothing.
@@ -346,7 +356,7 @@ defmodule BotArmyPara.Handheld do
 
   defp running_message(running) do
     "#{running["switch"]}/#{running["action"]} is still running (started #{running["started_at"]})" <>
-      " — read ops.handheld.state; one press at a time, or two adb sessions fight for the device"
+      " — read para.handheld.state; one press at a time, or two adb sessions fight for the device"
   end
 
   # --- shell -------------------------------------------------------------
