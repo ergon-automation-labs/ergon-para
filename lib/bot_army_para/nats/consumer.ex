@@ -37,6 +37,11 @@ defmodule BotArmyPara.NATS.Consumer do
     "para.digest.generate",
     "para.system.config",
     "para.auth.get_write_token",
+    # Handheld switches (Nova spare capacity, travel park). Primary only: the
+    # device is on one machine, and this bot is the only one running as the
+    # operator whose adb server owns it. See BotArmyPara.Handheld.
+    "ops.handheld.state",
+    "ops.handheld.switch",
     # Fleet health check target (make verify-bot-nats BOT=para). Primary only,
     # like every other base subject: two answers to one request is a race.
     "bot.para.health"
@@ -89,6 +94,19 @@ defmodule BotArmyPara.NATS.Consumer do
       type: :request_reply,
       description:
         "Retrieve PARA write token for authenticated operations (bootstrap endpoint, no auth required)"
+    },
+    %{
+      subject: "ops.handheld.state",
+      type: :request_reply,
+      description:
+        "The two handheld switches as the verbs report them: nova (spare capacity) and travel (declared absence)"
+    },
+    %{
+      subject: "ops.handheld.switch",
+      type: :request_reply,
+      required: ["switch", "action"],
+      description:
+        "Ask for a switch change; answers accepted, then read ops.handheld.state. switch=nova|travel, action=on|off|toggle|park|unpark"
     }
   ]
 
@@ -379,6 +397,8 @@ defmodule BotArmyPara.NATS.Consumer do
     "para.digest.generate" => :handle_para_digest_generate,
     "para.system.config" => :handle_para_system_config,
     "para.auth.get_write_token" => :handle_para_auth_get_write_token,
+    "ops.handheld.state" => :handle_handheld_state,
+    "ops.handheld.switch" => :handle_handheld_switch,
     "bot.para.health" => :handle_health
   }
 
@@ -566,6 +586,110 @@ defmodule BotArmyPara.NATS.Consumer do
       })
 
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+  end
+
+  @doc """
+  `ops.handheld.state` — both switches, read from the things that own them.
+
+  Answers even when a verb is unwell: a switch that cannot be read is `known:
+  false` with the reason, never a missing row. A surface that draws only what it
+  could read tells a person the switch does not exist.
+  """
+  def handle_handheld_state(msg, state) do
+    response = handheld_state_reply()
+    if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+  rescue
+    error ->
+      Logger.warning("ops.handheld.state failed: #{inspect(error)}")
+
+      if state.conn,
+        do:
+          Gnat.pub(
+            state.conn,
+            msg.reply_to,
+            Reply.error("handheld state unavailable", :unavailable)
+          )
+  end
+
+  @doc "The reply for `ops.handheld.state`, without a connection."
+  def handheld_state_reply, do: Reply.ok(BotArmyPara.Handheld.read())
+
+  @doc """
+  `ops.handheld.switch` — accept, then poll `ops.handheld.state`.
+
+  Refusals name what was refused: an unknown switch lists the switches it has, a
+  missing field is `missing_fields` with `missing: ["until"]`, a date that is not
+  real is `bad_date` quoting it back, and a second press while the first is still
+  running is `already_running` with what is running. Silence would be read as a
+  dead door, and a press that "worked" while nothing happened is worse.
+  """
+  def handle_handheld_switch(msg, state) do
+    response = handheld_switch_reply(msg.body)
+    if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+  rescue
+    error ->
+      Logger.warning("ops.handheld.switch failed: #{inspect(error)}")
+
+      if state.conn,
+        do:
+          Gnat.pub(
+            state.conn,
+            msg.reply_to,
+            Reply.error("handheld switch unavailable", :unavailable)
+          )
+  end
+
+  @doc """
+  The reply for one `ops.handheld.switch` body, without a connection.
+
+  Split out so the refusals are testable by replaying a real request body: the bus
+  is a transport, and a door whose refusals can only be tested through a broker is
+  a door whose refusals are untested.
+  """
+  def handheld_switch_reply(body) do
+    with {:ok, payload} <- decode_request_body(body),
+         {:ok, switch} <- field(payload, "switch"),
+         {:ok, action} <- field(payload, "action"),
+         {:ok, running} <-
+           BotArmyPara.Handheld.switch(switch, action,
+             until: payload["until"],
+             reason: payload["reason"]
+           ) do
+      Reply.ok(%{
+        "accepted" => true,
+        "switch" => running["switch"],
+        "action" => running["action"],
+        "note" => running["note"],
+        "started_at" => running["started_at"],
+        "then" => "read ops.handheld.state; last says what the verb printed"
+      })
+    else
+      {:error, :invalid_json} ->
+        Reply.error("invalid JSON", :validation_error)
+
+      {:error, code, message} ->
+        Reply.error(message, code)
+
+      {:error, code, message, field} ->
+        with_missing(Reply.error(message, code), field)
+    end
+  end
+
+  # `Reply.error/2` answers an encoded string, so the field list is added to the
+  # map it encodes rather than to its bytes.
+  defp with_missing(reply, field) do
+    reply |> Jason.decode!() |> Map.put("missing", [field]) |> Jason.encode!()
+  end
+
+  defp field(payload, name) do
+    case payload[name] do
+      value when is_binary(value) and value != "" ->
+        {:ok, value}
+
+      _ ->
+        {:error, :missing_fields, "ops.handheld.switch needs switch and action; missing: #{name}",
+         name}
+    end
   end
 
   @doc """

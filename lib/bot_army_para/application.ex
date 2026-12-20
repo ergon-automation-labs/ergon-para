@@ -62,6 +62,9 @@ defmodule BotArmyPara.Application do
       children
     else
       [
+        # The handheld switches: one verb at a time, and the answer is "accepted",
+        # so the state of a press lives here rather than in a caller's patience.
+        BotArmyPara.Handheld,
         {BotArmyPara.NATS.Consumer, []},
         # Started after the consumer, which casts it the leader role; until the
         # first cast it stays idle and holds its place in the journal.
