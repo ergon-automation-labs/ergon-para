@@ -42,7 +42,9 @@ defmodule BotArmyPara.Journal.DiagnosticsTest do
   end
 
   test "a parked entry keeps the body, so it can be applied by hand" do
-    body = Jason.encode!(%{"subject" => "para.capture.append", "reason" => "append", "body" => "{:ok}"})
+    body =
+      Jason.encode!(%{"subject" => "para.capture.append", "reason" => "append", "body" => "{:ok}"})
+
     message = %{"seq" => 42, "data" => Base.encode64(body)}
 
     entry = Diagnostics.normalize_entry(message)
@@ -80,7 +82,12 @@ defmodule BotArmyPara.Journal.DiagnosticsTest do
         case Map.fetch(messages, seq) do
           {:ok, body} ->
             {:ok,
-             %{body: Jason.encode!(%{"message" => %{"seq" => seq, "data" => Base.encode64(Jason.encode!(body))}})}}
+             %{
+               body:
+                 Jason.encode!(%{
+                   "message" => %{"seq" => seq, "data" => Base.encode64(Jason.encode!(body))}
+                 })
+             }}
 
           :error ->
             {:ok, %{body: Jason.encode!(%{"error" => %{"code" => 10_037}})}}
@@ -121,7 +128,11 @@ defmodule BotArmyPara.Journal.DiagnosticsTest do
 
     test "a server error is returned, never zeros" do
       requester = fn _conn, _subject, _payload, _opts ->
-        {:ok, %{body: Jason.encode!(%{"error" => %{"code" => 404, "description" => "consumer not found"}})}}
+        {:ok,
+         %{
+           body:
+             Jason.encode!(%{"error" => %{"code" => 404, "description" => "consumer not found"}})
+         }}
       end
 
       assert {:error, %{"code" => 404}} = Diagnostics.stats(:conn, requester: requester)

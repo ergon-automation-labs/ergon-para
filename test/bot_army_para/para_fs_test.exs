@@ -144,7 +144,10 @@ defmodule BotArmyPara.ParaFsTest do
 
     for path <- ["projects", "projects/"] do
       assert {:ok, %{"entries" => [%{"name" => "Bot Army"}]}} =
-               BotArmyPara.ParaFs.handle_list(%{"schema_version" => "1.0", "relative_path" => path})
+               BotArmyPara.ParaFs.handle_list(%{
+                 "schema_version" => "1.0",
+                 "relative_path" => path
+               })
     end
   end
 
@@ -159,7 +162,10 @@ defmodule BotArmyPara.ParaFsTest do
 
   test "a name that only begins like a bucket is still refused" do
     assert {:error, message, _code} =
-             BotArmyPara.ParaFs.handle_list(%{"schema_version" => "1.0", "relative_path" => "projectsX"})
+             BotArmyPara.ParaFs.handle_list(%{
+               "schema_version" => "1.0",
+               "relative_path" => "projectsX"
+             })
 
     assert message =~ "must start with one of"
   end

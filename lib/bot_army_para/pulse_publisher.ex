@@ -86,7 +86,9 @@ defmodule BotArmyPara.PulsePublisher do
   end
 
   defp publish_system_health(%{started_at: started_at}) do
-    tenant_id = System.get_env("BOT_ARMY_TENANT_ID") || BotArmyLibraryRuntime.Tenant.default_tenant_id()
+    tenant_id =
+      System.get_env("BOT_ARMY_TENANT_ID") || BotArmyLibraryRuntime.Tenant.default_tenant_id()
+
     signal = health_signal()
 
     uptime_seconds =
@@ -123,8 +125,11 @@ defmodule BotArmyPara.PulsePublisher do
     }
 
     case BotArmyLibraryRuntime.NATS.Publisher.publish("bot.#{@service_name}.journal", payload) do
-      {:ok, _} -> :ok
-      {:error, reason} -> Logger.warning("[PulsePublisher] journal depth publish failed: #{inspect(reason)}")
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("[PulsePublisher] journal depth publish failed: #{inspect(reason)}")
     end
   end
 
